@@ -18,6 +18,7 @@ export type RemoteMap = {
 	GuardState: RemoteEvent,
 	UltMove: RemoteEvent,
 	StudioDevAction: RemoteEvent,
+	PlayerModeEvent: RemoteEvent,
 	GetProfile: RemoteFunction,
 	BuyCharacter: RemoteFunction,
 	EquipCharacter: RemoteFunction,

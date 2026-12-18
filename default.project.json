@@ -17,9 +17,9 @@
     "StarterPlayer": {
       "$className": "StarterPlayer",
       "$properties": {
-        "EnableMouseLockOption": true,
-        "CameraMinZoomDistance": 0.5,
-        "CameraMaxZoomDistance": 20,
+        "EnableMouseLockOption": false,
+        "CameraMinZoomDistance": 5,
+        "CameraMaxZoomDistance": 22,
         "AutoJumpEnabled": false
       },
       "StarterPlayerScripts": {

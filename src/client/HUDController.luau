@@ -25,12 +25,22 @@ local screenGui: ScreenGui? = nil
 -- Top / Skill / Tech UI elements
 local roundLabel: TextLabel? = nil
 local coinsLabel: TextLabel? = nil
+local koDeathLabel: TextLabel? = nil
 local fighterLabel: TextLabel? = nil
 local empowerBanner: TextLabel? = nil
 local sprintBadge: TextLabel? = nil
+local spawnShieldBanner: TextLabel? = nil
+local crosshairDot: Frame? = nil
+local respawnOverlay: Frame? = nil
+local respawnTitleLbl: TextLabel? = nil
+local respawnSubLbl: TextLabel? = nil
 local stallLabel: TextLabel? = nil
+local stallStaminaFill: Frame? = nil
 local techPopupLabel: TextLabel? = nil
 local ultTargetBanner: TextLabel? = nil
+local oobBanner: TextLabel? = nil
+local soundControllerRef: any = nil
+local lastOOBCeil = 0
 local controlsStrip: TextLabel? = nil
 local feedContainer: Frame? = nil
 local chargeFrame: Frame? = nil
@@ -468,16 +478,23 @@ function HUDController.ToggleControlsHint()
 	end
 end
 
+function HUDController.SetSoundController(sndCtrl: any)
+	soundControllerRef = sndCtrl
+end
+
 function HUDController.UpdateState(profile: Types.PlayerProfile?, combat: { [string]: any }?)
 	if profile then
 		if coinsLabel then
 			coinsLabel.Text = "Coins: " .. tostring(profile.Coins)
 		end
+		if koDeathLabel then
+			koDeathLabel.Text = string.format("KO: %d  |  ตาย: %d", profile.RingOuts or 0, profile.Deaths or 0)
+		end
 		local def = CharacterConfig.Get(profile.EquippedCharacter)
 		currentAccent = def.PrimaryColor
 
 		if fighterLabel then
-			fighterLabel.Text = "v3.1  |  " .. def.DisplayName .. "  |  " .. def.WeaponName
+			fighterLabel.Text = "v17.0  |  [" .. def.Series .. "]  " .. def.DisplayName .. "  |  " .. def.WeaponName
 			fighterLabel.TextColor3 = def.PrimaryColor
 		end
 
@@ -649,13 +666,24 @@ function HUDController.PulseM1Card(step: number)
 	}):Play()
 end
 
-function HUDController.SetStallIndicator(active: boolean, spotName: string?, duration: number?)
+function HUDController.SetStallIndicator(active: boolean, spotName: string?, duration: number?, staminaFrac: number?)
 	if not stallLabel then
 		return
 	end
 	stallLabel.Visible = active
 	if active then
-		stallLabel.Text = string.format("STALLING: %s (%.1fs)  [Space = Stall Hop]", spotName or "Cliff", duration or 0)
+		local frac = math.clamp(staminaFrac or 1, 0, 1)
+		stallLabel.Text = string.format("CLIMBING: %s  [W = Climb | Space = Wall Hop]", spotName or "Cliff Wall")
+		if stallStaminaFill then
+			stallStaminaFill.Size = UDim2.fromScale(frac, 1)
+			if frac > 0.5 then
+				stallStaminaFill.BackgroundColor3 = Color3.fromRGB(95, 255, 165)
+			elseif frac > 0.25 then
+				stallStaminaFill.BackgroundColor3 = Color3.fromRGB(255, 195, 55)
+			else
+				stallStaminaFill.BackgroundColor3 = Color3.fromRGB(255, 65, 80)
+			end
+		end
 	end
 end
 
@@ -681,7 +709,54 @@ function HUDController.SetUltTargeting(active: boolean, timeLeft: number?)
 	end
 end
 
-function HUDController.Init(onTouchSkill: (string, boolean) -> (), onToggleShop: () -> (), onToggleSprint: (() -> ())?)
+function HUDController.SetCrosshairVisible(visible: boolean)
+	if crosshairDot then
+		crosshairDot.Visible = visible
+	end
+end
+
+function HUDController.SetPlayerMode(data: { [string]: any })
+	local mode = tostring(data.Mode or "Menu")
+	if screenGui then
+		screenGui.Enabled = (mode == "Playing" or mode == "Dead")
+	end
+	if koDeathLabel and (data.KOs ~= nil or data.Deaths ~= nil) then
+		koDeathLabel.Text = string.format("KO: %d  |  ตาย: %d", tonumber(data.KOs) or 0, tonumber(data.Deaths) or 0)
+	end
+	if spawnShieldBanner then
+		spawnShieldBanner.Visible = (mode == "Playing" and data.HasSpawnShield == true)
+	end
+	if respawnOverlay then
+		respawnOverlay.Visible = (mode == "Dead")
+		if mode == "Dead" then
+			local paused = data.RespawnPaused == true
+			local left = tonumber(data.RespawnLeft) or 0
+			if respawnTitleLbl then
+				if paused then
+					respawnTitleLbl.Text = "⏸ หยุดเวลานับถอยหลังเกิด"
+					respawnTitleLbl.TextColor3 = Color3.fromRGB(120, 225, 255)
+				else
+					respawnTitleLbl.Text = string.format("เกิดใหม่ใน %.1f วิ...", math.max(0, left))
+					respawnTitleLbl.TextColor3 = Color3.fromRGB(255, 215, 85)
+				end
+			end
+			if respawnSubLbl then
+				respawnSubLbl.Text = if paused
+					then "กำลังเลือกตัวละครในร้านค้า — ปิดร้านเมื่อเลือกเสร็จเพื่อเกิดทันที!"
+					else "กด [B] หรือปุ่มด้านล่างเพื่อเปลี่ยนตัวละคร (จะหยุดเวลาเกิดให้อัตโนมัติ)"
+			end
+		end
+	end
+end
+
+function HUDController.Init(
+	onTouchSkill: (string, boolean) -> (),
+	onToggleShop: () -> (),
+	onToggleSprint: (() -> ())?,
+	onToggleAFK: (() -> ())?,
+	onOpenMenu: (() -> ())?,
+	onOpenSettings: (() -> ())?
+)
 	local playerGui = localPlayer:WaitForChild("PlayerGui")
 	local existing = playerGui:FindFirstChild("DoomSumoHUD")
 	if existing then
@@ -697,6 +772,7 @@ function HUDController.Init(onTouchSkill: (string, boolean) -> (), onToggleShop:
 	vigGui.Name = "DoomSumoVignette"
 	vigGui.ResetOnSpawn = false
 	vigGui.IgnoreGuiInset = true
+	vigGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 	vigGui.DisplayOrder = 1
 	vigGui.Parent = playerGui
 
@@ -732,14 +808,15 @@ function HUDController.Init(onTouchSkill: (string, boolean) -> (), onToggleShop:
 	gui.Name = "DoomSumoHUD"
 	gui.ResetOnSpawn = false
 	gui.IgnoreGuiInset = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 	gui.DisplayOrder = 2
 	gui.Parent = playerGui
 	screenGui = gui
 
-	-- 1. Top Bar
+	-- 1. Top Bar (fits cleanly on all viewport widths without clipping [B] Shop)
 	local topBar = Instance.new("Frame")
-	topBar.Size = UDim2.new(0.86, 0, 0, 50)
-	topBar.Position = UDim2.new(0.5, 0, 0, 10)
+	topBar.Size = UDim2.new(0.95, 0, 0, 48)
+	topBar.Position = UDim2.new(0.5, 0, 0, 8)
 	topBar.AnchorPoint = Vector2.new(0.5, 0)
 	topBar.BackgroundColor3 = Color3.fromRGB(16, 18, 26)
 	topBar.BackgroundTransparency = 0.18
@@ -748,49 +825,208 @@ function HUDController.Init(onTouchSkill: (string, boolean) -> (), onToggleShop:
 	makeStroke(topBar, Color3.fromRGB(70, 76, 98), 1.5)
 
 	local rLbl = Instance.new("TextLabel")
-	rLbl.Size = UDim2.new(0.54, 0, 1, 0)
+	rLbl.Size = UDim2.new(0.32, 0, 1, 0)
 	rLbl.Position = UDim2.fromOffset(14, 0)
 	rLbl.BackgroundTransparency = 1
 	rLbl.Font = Enum.Font.GothamBold
-	rLbl.Text = "Anime Doom Sumo — Connecting..."
+	rLbl.Text = "Anime Doom Sumo — Grand Colosseum"
 	rLbl.TextColor3 = Color3.fromRGB(240, 244, 255)
-	rLbl.TextSize = 15
+	rLbl.TextSize = 14
+	rLbl.TextTruncate = Enum.TextTruncate.AtEnd
 	rLbl.TextXAlignment = Enum.TextXAlignment.Left
 	rLbl.Parent = topBar
 	roundLabel = rLbl
 
+	local kdLbl = Instance.new("TextLabel")
+	kdLbl.Size = UDim2.fromOffset(132, 34)
+	kdLbl.Position = UDim2.new(1, -566, 0.5, -17)
+	kdLbl.BackgroundColor3 = Color3.fromRGB(26, 28, 42)
+	kdLbl.Font = Enum.Font.GothamBlack
+	kdLbl.Text = "KO: 0  |  ตาย: 0"
+	kdLbl.TextColor3 = Color3.fromRGB(135, 240, 185)
+	kdLbl.TextSize = 13
+	kdLbl.Parent = topBar
+	makeCorner(kdLbl, 8)
+	koDeathLabel = kdLbl
+
 	local cLbl = Instance.new("TextLabel")
-	cLbl.Size = UDim2.fromOffset(150, 34)
-	cLbl.Position = UDim2.new(1, -290, 0.5, -17)
+	cLbl.Size = UDim2.fromOffset(136, 34)
+	cLbl.Position = UDim2.new(1, -426, 0.5, -17)
 	cLbl.BackgroundColor3 = Color3.fromRGB(32, 30, 22)
 	cLbl.Font = Enum.Font.GothamBlack
 	cLbl.Text = "Coins: 0"
 	cLbl.TextColor3 = Color3.fromRGB(255, 214, 82)
-	cLbl.TextSize = 15
+	cLbl.TextSize = 14
 	cLbl.Parent = topBar
 	makeCorner(cLbl, 8)
 	coinsLabel = cLbl
 
+	local afkBtn = Instance.new("TextButton")
+	afkBtn.Size = UDim2.fromOffset(72, 34)
+	afkBtn.Position = UDim2.new(1, -282, 0.5, -17)
+	afkBtn.BackgroundColor3 = Color3.fromRGB(95, 62, 138)
+	afkBtn.Font = Enum.Font.GothamBlack
+	afkBtn.Text = "💤 AFK"
+	afkBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	afkBtn.TextSize = 12
+	afkBtn.Parent = topBar
+	makeCorner(afkBtn, 8)
+	afkBtn.Activated:Connect(function()
+		if onToggleAFK then
+			onToggleAFK()
+		end
+	end)
+
+	local menuBtn = Instance.new("TextButton")
+	menuBtn.Size = UDim2.fromOffset(58, 34)
+	menuBtn.Position = UDim2.new(1, -204, 0.5, -17)
+	menuBtn.BackgroundColor3 = Color3.fromRGB(54, 62, 86)
+	menuBtn.Font = Enum.Font.GothamBlack
+	menuBtn.Text = "🏠"
+	menuBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	menuBtn.TextSize = 15
+	menuBtn.Parent = topBar
+	makeCorner(menuBtn, 8)
+	menuBtn.Activated:Connect(function()
+		if onOpenMenu then
+			onOpenMenu()
+		end
+	end)
+
+	local setBtn = Instance.new("TextButton")
+	setBtn.Size = UDim2.fromOffset(38, 34)
+	setBtn.Position = UDim2.new(1, -140, 0.5, -17)
+	setBtn.BackgroundColor3 = Color3.fromRGB(54, 62, 86)
+	setBtn.Font = Enum.Font.GothamBlack
+	setBtn.Text = "⚙"
+	setBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	setBtn.TextSize = 16
+	setBtn.Parent = topBar
+	makeCorner(setBtn, 8)
+	setBtn.Activated:Connect(function()
+		if onOpenSettings then
+			onOpenSettings()
+		end
+	end)
+
 	local shopBtn = Instance.new("TextButton")
-	shopBtn.Size = UDim2.fromOffset(120, 34)
-	shopBtn.Position = UDim2.new(1, -130, 0.5, -17)
+	shopBtn.Size = UDim2.fromOffset(92, 34)
+	shopBtn.Position = UDim2.new(1, -98, 0.5, -17)
 	shopBtn.BackgroundColor3 = Color3.fromRGB(220, 70, 55)
 	shopBtn.Font = Enum.Font.GothamBlack
 	shopBtn.Text = "[B] Shop"
 	shopBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	shopBtn.TextSize = 15
+	shopBtn.TextSize = 13
 	shopBtn.Parent = topBar
 	makeCorner(shopBtn, 8)
 	shopBtn.Activated:Connect(onToggleShop)
 
+	-- Center Shift-Lock Crosshair Dot
+	local xhair = Instance.new("Frame")
+	xhair.Name = "ShiftLockCrosshair"
+	xhair.Size = UDim2.fromOffset(8, 8)
+	xhair.Position = UDim2.fromScale(0.5, 0.5)
+	xhair.AnchorPoint = Vector2.new(0.5, 0.5)
+	xhair.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	xhair.BackgroundTransparency = 0.15
+	xhair.BorderSizePixel = 0
+	xhair.Visible = false
+	xhair.Parent = gui
+	makeCorner(xhair, 4)
+	makeStroke(xhair, Color3.fromRGB(16, 18, 28), 1.5)
+	crosshairDot = xhair
+
+	-- Spawn Shield Indicator Banner
+	local shBanner = Instance.new("TextLabel")
+	shBanner.Name = "SpawnShieldBanner"
+	shBanner.Size = UDim2.fromOffset(420, 32)
+	shBanner.Position = UDim2.new(0.5, -210, 0, 146)
+	shBanner.BackgroundColor3 = Color3.fromRGB(18, 46, 68)
+	shBanner.BackgroundTransparency = 0.12
+	shBanner.Font = Enum.Font.GothamBlack
+	shBanner.Text = "🛡 SPAWN SHIELD ACTIVE — ขยับตัวหรือโจมตีเพื่อเริ่มสู้!"
+	shBanner.TextColor3 = Color3.fromRGB(125, 238, 255)
+	shBanner.TextSize = 14
+	shBanner.Visible = false
+	shBanner.Parent = gui
+	makeCorner(shBanner, 10)
+	makeStroke(shBanner, Color3.fromRGB(95, 225, 255), 2)
+	spawnShieldBanner = shBanner
+
+	-- Fast Respawn Countdown Overlay (Pause when Shop opens + quick Swap / AFK buttons!)
+	local rOverlay = Instance.new("Frame")
+	rOverlay.Name = "RespawnOverlay"
+	rOverlay.Size = UDim2.fromOffset(460, 162)
+	rOverlay.Position = UDim2.fromScale(0.5, 0.42)
+	rOverlay.AnchorPoint = Vector2.new(0.5, 0.5)
+	rOverlay.BackgroundColor3 = Color3.fromRGB(14, 16, 26)
+	rOverlay.BackgroundTransparency = 0.08
+	rOverlay.Visible = false
+	rOverlay.ZIndex = 8
+	rOverlay.Parent = gui
+	makeCorner(rOverlay, 14)
+	makeStroke(rOverlay, Color3.fromRGB(255, 195, 65), 2)
+	respawnOverlay = rOverlay
+
+	local rtLbl = Instance.new("TextLabel")
+	rtLbl.Size = UDim2.new(1, -24, 0, 42)
+	rtLbl.Position = UDim2.fromOffset(12, 12)
+	rtLbl.BackgroundTransparency = 1
+	rtLbl.Font = Enum.Font.GothamBlack
+	rtLbl.Text = "เกิดใหม่ใน 3.0 วิ..."
+	rtLbl.TextColor3 = Color3.fromRGB(255, 215, 85)
+	rtLbl.TextSize = 28
+	rtLbl.Parent = rOverlay
+	respawnTitleLbl = rtLbl
+
+	local rsLbl = Instance.new("TextLabel")
+	rsLbl.Size = UDim2.new(1, -24, 0, 34)
+	rsLbl.Position = UDim2.fromOffset(12, 56)
+	rsLbl.BackgroundTransparency = 1
+	rsLbl.Font = Enum.Font.GothamBold
+	rsLbl.TextWrapped = true
+	rsLbl.Text = "กด [B] หรือปุ่มด้านล่างเพื่อเปลี่ยนตัวละคร (จะหยุดเวลาเกิดให้อัตโนมัติ)"
+	rsLbl.TextColor3 = Color3.fromRGB(215, 222, 240)
+	rsLbl.TextSize = 13
+	rsLbl.Parent = rOverlay
+	respawnSubLbl = rsLbl
+
+	local swapDeadBtn = Instance.new("TextButton")
+	swapDeadBtn.Size = UDim2.fromOffset(250, 42)
+	swapDeadBtn.Position = UDim2.fromOffset(20, 104)
+	swapDeadBtn.BackgroundColor3 = Color3.fromRGB(52, 115, 225)
+	swapDeadBtn.Font = Enum.Font.GothamBlack
+	swapDeadBtn.Text = "🛒 เปลี่ยนตัวละคร (หยุดเวลาเกิด)"
+	swapDeadBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	swapDeadBtn.TextSize = 14
+	swapDeadBtn.Parent = rOverlay
+	makeCorner(swapDeadBtn, 10)
+	swapDeadBtn.Activated:Connect(onToggleShop)
+
+	local afkDeadBtn = Instance.new("TextButton")
+	afkDeadBtn.Size = UDim2.fromOffset(156, 42)
+	afkDeadBtn.Position = UDim2.new(1, -176, 0, 104)
+	afkDeadBtn.BackgroundColor3 = Color3.fromRGB(102, 66, 148)
+	afkDeadBtn.Font = Enum.Font.GothamBlack
+	afkDeadBtn.Text = "💤 พักก่อน (AFK)"
+	afkDeadBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	afkDeadBtn.TextSize = 14
+	afkDeadBtn.Parent = rOverlay
+	makeCorner(afkDeadBtn, 10)
+	afkDeadBtn.Activated:Connect(function()
+		if onToggleAFK then
+			onToggleAFK()
+		end
+	end)
+
 	-- Fighter & Weapon Sub-badge
 	local fLbl = Instance.new("TextLabel")
-	fLbl.Size = UDim2.fromOffset(380, 26)
-	fLbl.Position = UDim2.new(0.5, -190, 0, 64)
+	fLbl.Size = UDim2.fromOffset(480, 26)
+	fLbl.Position = UDim2.new(0.5, -240, 0, 64)
 	fLbl.BackgroundColor3 = Color3.fromRGB(16, 18, 26)
 	fLbl.BackgroundTransparency = 0.25
 	fLbl.Font = Enum.Font.GothamBold
-	fLbl.Text = "v3.1  |  Monkey D. Luffy  |  Armament Haki Fists"
+	fLbl.Text = "v8.0  |  [One Piece]  Monkey D. Luffy  |  Armament Haki Fists"
 	fLbl.TextColor3 = Color3.fromRGB(220, 45, 45)
 	fLbl.TextSize = 13
 	fLbl.Parent = gui
@@ -912,6 +1148,24 @@ function HUDController.Init(onTouchSkill: (string, boolean) -> (), onToggleShop:
 	makeCorner(cBox, 10)
 	makeStroke(cBox, Color3.fromRGB(255, 200, 70), 1.5)
 	comboContainer = cBox
+
+	-- Out-of-Bounds Countdown Warning Banner
+	local oob = Instance.new("TextLabel")
+	oob.Name = "OOBWarning"
+	oob.Size = UDim2.fromOffset(470, 52)
+	oob.Position = UDim2.new(0.5, -235, 0, 146)
+	oob.BackgroundColor3 = Color3.fromRGB(165, 22, 30)
+	oob.BackgroundTransparency = 0.14
+	oob.Font = Enum.Font.GothamBlack
+	oob.Text = "OUT OF BOUNDS! RETURN TO ARENA (5.0s)"
+	oob.TextColor3 = Color3.fromRGB(255, 240, 220)
+	oob.TextStrokeTransparency = 0.2
+	oob.TextSize = 18
+	oob.Visible = false
+	oob.Parent = gui
+	makeCorner(oob, 12)
+	makeStroke(oob, Color3.fromRGB(255, 195, 80), 2)
+	oobBanner = oob
 
 	local cMain = Instance.new("TextLabel")
 	cMain.Size = UDim2.new(1, -12, 0, 28)
@@ -1110,17 +1364,37 @@ function HUDController.Init(onTouchSkill: (string, boolean) -> (), onToggleShop:
 	cHint.Parent = cFrame
 
 	local sLbl = Instance.new("TextLabel")
-	sLbl.Size = UDim2.fromOffset(360, 28)
-	sLbl.Position = UDim2.new(0.5, -180, 1, -218)
-	sLbl.BackgroundColor3 = Color3.fromRGB(20, 40, 32)
-	sLbl.BackgroundTransparency = 0.15
+	sLbl.Size = UDim2.fromOffset(390, 38)
+	sLbl.Position = UDim2.new(0.5, -195, 1, -226)
+	sLbl.BackgroundColor3 = Color3.fromRGB(16, 28, 24)
+	sLbl.BackgroundTransparency = 0.12
 	sLbl.Font = Enum.Font.GothamBlack
-	sLbl.Text = "STALLING"
+	sLbl.Text = "CLIMBING"
 	sLbl.TextColor3 = Color3.fromRGB(145, 255, 175)
-	sLbl.TextSize = 14
+	sLbl.TextSize = 13
+	sLbl.TextYAlignment = Enum.TextYAlignment.Top
 	sLbl.Visible = false
 	sLbl.Parent = gui
 	makeCorner(sLbl, 8)
+	makeStroke(sLbl, Color3.fromRGB(95, 225, 165), 1.5)
+	local sPad = Instance.new("UIPadding")
+	sPad.PaddingTop = UDim.new(0, 4)
+	sPad.Parent = sLbl
+
+	local sTrack = Instance.new("Frame")
+	sTrack.Size = UDim2.new(1, -18, 0, 7)
+	sTrack.Position = UDim2.new(0, 9, 1, -12)
+	sTrack.BackgroundColor3 = Color3.fromRGB(26, 32, 38)
+	sTrack.ClipsDescendants = true
+	sTrack.Parent = sLbl
+	makeCorner(sTrack, 4)
+
+	local sFill = Instance.new("Frame")
+	sFill.Size = UDim2.fromScale(1, 1)
+	sFill.BackgroundColor3 = Color3.fromRGB(95, 255, 165)
+	sFill.Parent = sTrack
+	makeCorner(sFill, 4)
+	stallStaminaFill = sFill
 	stallLabel = sLbl
 
 	local eLbl = Instance.new("TextLabel")
@@ -1184,7 +1458,7 @@ function HUDController.Init(onTouchSkill: (string, boolean) -> (), onToggleShop:
 	hint.AnchorPoint = Vector2.new(0.5, 0)
 	hint.BackgroundTransparency = 1
 	hint.Font = Enum.Font.Gotham
-	hint.Text = "Sprint: 2x W / Ctrl | M1: Punch Combo | Hold Q: Charge Punch (Space = Bounce) | E: Slam | F: Guard | R: Ult | B: Shop | Right-Click: Rotate Cam | [H] Hide"
+	hint.Text = "LeftShift: วิ่ง | LeftAlt: ปลดล็อกเมาส์ | M1: ต่อย | Q / E / F / R: สกิลอนิเมะ | B: ร้านค้า | W+Space ข้างขอบ: ปีนขอบ | [H] ซ่อนแถบ"
 	hint.TextColor3 = Color3.fromRGB(200, 208, 228)
 	hint.TextSize = 11
 	hint.Parent = gui
@@ -1289,6 +1563,28 @@ function HUDController.Init(onTouchSkill: (string, boolean) -> (), onToggleShop:
 				selfHpContainer.Position = selfBarBasePos + UDim2.fromOffset(ox, oy)
 			else
 				selfHpContainer.Position = selfBarBasePos
+			end
+		end
+
+		-- Out-of-Bounds Countdown Display & Warning Beep
+		if oobBanner then
+			local char = localPlayer.Character
+			local oobLeft = if char then tonumber(char:GetAttribute("OOBTimeLeft")) else nil
+			if oobLeft and oobLeft > 0.01 then
+				oobBanner.Visible = true
+				oobBanner.Text = string.format("⚠ OUT OF BOUNDS! กลับขึ้นสนามภายใน %.1fs ไม่งั้นตาย!", oobLeft)
+				local pulse = math.sin(now * 14) * 0.5 + 0.5
+				oobBanner.BackgroundColor3 = Color3.fromRGB(math.floor(145 + pulse * 85), 20, 28)
+				local ceilSec = math.ceil(oobLeft)
+				if ceilSec ~= lastOOBCeil then
+					lastOOBCeil = ceilSec
+					if soundControllerRef then
+						soundControllerRef.PlayOOBTick(ceilSec)
+					end
+				end
+			else
+				oobBanner.Visible = false
+				lastOOBCeil = 0
 			end
 		end
 

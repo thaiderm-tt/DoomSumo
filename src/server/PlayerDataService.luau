@@ -39,6 +39,7 @@ local function createDefaultProfile(): Types.PlayerProfile
 		EquippedCharacter = "Luffy",
 		Wins = 0,
 		RingOuts = 0,
+		Deaths = 0,
 		BestStallTime = 0,
 		OnboardingStep = 0,
 	}
@@ -73,6 +74,9 @@ local function sanitizeProfile(raw: any): Types.PlayerProfile
 	end
 	if type(raw.RingOuts) == "number" then
 		profile.RingOuts = math.max(0, math.floor(raw.RingOuts))
+	end
+	if type(raw.Deaths) == "number" then
+		profile.Deaths = math.max(0, math.floor(raw.Deaths))
 	end
 	if type(raw.BestStallTime) == "number" then
 		profile.BestStallTime = math.max(0, raw.BestStallTime)
@@ -135,26 +139,26 @@ local function updateLeaderstats(player: Player)
 		ls.Name = "leaderstats"
 		ls.Parent = player
 
-		local winsVal = Instance.new("IntValue")
-		winsVal.Name = "Wins"
-		winsVal.Parent = ls
-
 		local koVal = Instance.new("IntValue")
-		koVal.Name = "RingOuts"
+		koVal.Name = "KOs"
 		koVal.Parent = ls
+
+		local deathsVal = Instance.new("IntValue")
+		deathsVal.Name = "Deaths"
+		deathsVal.Parent = ls
 
 		local coinsVal = Instance.new("IntValue")
 		coinsVal.Name = "Coins"
 		coinsVal.Parent = ls
 	end
 
-	local winsVal = ls:FindFirstChild("Wins")
-	if winsVal and winsVal:IsA("IntValue") then
-		winsVal.Value = profile.Wins
-	end
-	local koVal = ls:FindFirstChild("RingOuts")
+	local koVal = ls:FindFirstChild("KOs")
 	if koVal and koVal:IsA("IntValue") then
 		koVal.Value = profile.RingOuts
+	end
+	local deathsVal = ls:FindFirstChild("Deaths")
+	if deathsVal and deathsVal:IsA("IntValue") then
+		deathsVal.Value = profile.Deaths
 	end
 	local coinsVal = ls:FindFirstChild("Coins")
 	if coinsVal and coinsVal:IsA("IntValue") then
@@ -278,6 +282,12 @@ function PlayerDataService.RecordRingOut(player: Player)
 	local profile = PlayerDataService.GetProfile(player)
 	profile.RingOuts += 1
 	PlayerDataService.LogOnboardingStep(player, 4, "FirstRingOut")
+	PlayerDataService.SyncProfile(player)
+end
+
+function PlayerDataService.RecordDeath(player: Player)
+	local profile = PlayerDataService.GetProfile(player)
+	profile.Deaths += 1
 	PlayerDataService.SyncProfile(player)
 end
 

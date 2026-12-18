@@ -10,6 +10,7 @@
 
 local Workspace = game:GetService("Workspace")
 local Lighting = game:GetService("Lighting")
+local PhysicsService = game:GetService("PhysicsService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local Constants = require(ReplicatedStorage.Shared.Constants)
@@ -25,6 +26,7 @@ local function createPart(props: {
 	Shape: Enum.PartType?,
 	Transparency: number?,
 	CanCollide: boolean?,
+	CanQuery: boolean?,
 	CastShadow: boolean?,
 	Parent: Instance,
 }): Part
@@ -38,7 +40,9 @@ local function createPart(props: {
 		part.Shape = props.Shape
 	end
 	part.Transparency = props.Transparency or 0
-	part.CanCollide = if props.CanCollide ~= nil then props.CanCollide else true
+	local collidable = if props.CanCollide ~= nil then props.CanCollide else true
+	part.CanCollide = collidable
+	part.CanQuery = if props.CanQuery ~= nil then props.CanQuery else collidable
 	if props.CastShadow ~= nil then
 		part.CastShadow = props.CastShadow
 	end
@@ -138,6 +142,8 @@ local function createRadialSlab(config: {
 	RollDeg: number?,
 	Color: Color3,
 	Material: Enum.Material?,
+	CanCollide: boolean?,
+	CanQuery: boolean?,
 	IsStall: boolean?,
 	IsBounce: boolean?,
 	StallName: string?,
@@ -151,6 +157,7 @@ local function createRadialSlab(config: {
 
 	local baseCF = CFrame.lookAt(pos, pos + outDir)
 	local cf = baseCF * CFrame.Angles(math.rad(-config.TiltOutwardDeg), 0, math.rad(config.RollDeg or 0))
+	local collidable = if config.CanCollide ~= nil then config.CanCollide else true
 
 	local part = createPart({
 		Name = config.Name,
@@ -158,16 +165,18 @@ local function createRadialSlab(config: {
 		CFrame = cf,
 		Color = config.Color,
 		Material = config.Material or Enum.Material.Basalt,
+		CanCollide = collidable,
+		CanQuery = if config.CanQuery ~= nil then config.CanQuery else collidable,
 		Parent = config.Parent,
 	})
 
-	if config.IsStall then
+	if collidable and config.IsStall then
 		part:SetAttribute("IsStallSurface", true)
 		if config.StallName then
 			part:SetAttribute("StallName", config.StallName)
 		end
 	end
-	if config.IsBounce then
+	if collidable and config.IsBounce then
 		part:SetAttribute("IsBounceRamp", true)
 	end
 
@@ -179,6 +188,7 @@ local function createRadialSlab(config: {
 		trim.Color = config.GlowColor
 		trim.Material = Enum.Material.Neon
 		trim.CanCollide = false
+		trim.CanQuery = false
 		trim.Anchored = true
 		trim.Parent = config.Parent
 	end
@@ -393,6 +403,12 @@ end
 function ArenaBuilder.Build(): Folder
 	setupCinematicLighting()
 
+	pcall(function()
+		PhysicsService:RegisterCollisionGroup("ArenaCliffWall")
+		PhysicsService:RegisterCollisionGroup("SumoDummy")
+		PhysicsService:CollisionGroupSetCollidable("SumoDummy", "ArenaCliffWall", false)
+	end)
+
 	local existing = Workspace:FindFirstChild("Arena")
 	if existing and existing:IsA("Folder") then
 		return existing
@@ -408,8 +424,8 @@ function ArenaBuilder.Build(): Folder
 	arena.Parent = Workspace
 
 	local center = Constants.ARENA_CENTER
-	local radius = Constants.ARENA_RADIUS -- 92 studs (184-stud grand tournament ring!)
-	local safeRadius = radius - 18 -- 74 studs inner safe stone zone
+	local radius = Constants.ARENA_RADIUS -- 132 studs (264-stud massive tournament ring!)
+	local safeRadius = radius - 22 -- 110 studs inner safe sandstone zone
 	local deckThickness = Constants.ARENA_DECK_THICKNESS
 
 	-- 1. Grand Tournament Dohyo Platform: Outer Obsidian Danger Ring + Inner Warm Sandstone Floor
@@ -423,6 +439,9 @@ function ArenaBuilder.Build(): Folder
 		Parent = arena,
 	})
 	outerDangerDeck:SetAttribute("IsArenaFloor", true)
+	outerDangerDeck:SetAttribute("IsStallSurface", true)
+	outerDangerDeck:SetAttribute("IsClimbWall", true)
+	outerDangerDeck:SetAttribute("StallName", "Arena Rim")
 
 	local innerSafeDeck = createPart({
 		Name = "InnerSafeDohyo",
@@ -435,26 +454,53 @@ function ArenaBuilder.Build(): Folder
 	})
 	innerSafeDeck:SetAttribute("IsArenaFloor", true)
 
-	-- Sculpted Multi-Tiered Floating Island Cliff Base
-	local underTiers = {
-		{ Radius = radius - 4, Height = 14, Y = center.Y - deckThickness - 7, Color = Color3.fromRGB(58, 52, 66) },
-		{ Radius = radius - 16, Height = 16, Y = center.Y - deckThickness - 22, Color = Color3.fromRGB(48, 42, 56) },
-		{ Radius = radius - 32, Height = 18, Y = center.Y - deckThickness - 39, Color = Color3.fromRGB(38, 34, 46) },
-		{ Radius = radius - 52, Height = 20, Y = center.Y - deckThickness - 58, Color = Color3.fromRGB(30, 26, 38) },
-	}
-	for i, tier in ipairs(underTiers) do
-		local p = createPart({
-			Name = "CliffCore_" .. tostring(i),
-			Size = Vector3.new(tier.Height, tier.Radius * 2, tier.Radius * 2),
-			CFrame = CFrame.new(center.X, tier.Y, center.Z) * CFrame.Angles(0, 0, math.rad(90)),
-			Color = tier.Color,
-			Material = Enum.Material.Basalt,
+	-- Single 100% SMOOTH & FLUSH 118-stud Deep Climbable Vertical Cliff Wall (ZERO steps, ZERO overhang lip!)
+	-- Exact same radius as OuterDangerDeck so climbing straight up glides smoothly over the rim!
+	local cliffHeight = 118
+	local cliffCenterY = center.Y - deckThickness - (cliffHeight * 0.5)
+	local smoothCliff = createPart({
+		Name = "SmoothArenaCliff",
+		Size = Vector3.new(cliffHeight, radius * 2, radius * 2),
+		CFrame = CFrame.new(center.X, cliffCenterY, center.Z) * CFrame.Angles(0, 0, math.rad(90)),
+		Color = Color3.fromRGB(48, 44, 58),
+		Material = Enum.Material.Basalt,
+		Shape = Enum.PartType.Cylinder,
+		Parent = arena,
+	})
+	smoothCliff.CollisionGroup = "ArenaCliffWall"
+	smoothCliff:SetAttribute("IsStallSurface", true)
+	smoothCliff:SetAttribute("IsClimbWall", true)
+	smoothCliff:SetAttribute("StallName", "Arena Cliff Wall")
+
+	-- Purely visual non-collidable neon altitude rings along the smooth cliff (CanCollide=false, CanQuery=false)
+	for i, depthOffset in ipairs({ 30, 62, 92, 114 }) do
+		local ringY = center.Y - deckThickness - depthOffset
+		createPart({
+			Name = "CliffDepthRing_" .. tostring(i),
+			Size = Vector3.new(0.55, (radius + 0.35) * 2, (radius + 0.35) * 2),
+			CFrame = CFrame.new(center.X, ringY, center.Z) * CFrame.Angles(0, 0, math.rad(90)),
+			Color = if i == 1 then Color3.fromRGB(85, 225, 255) elseif i == 2 then Color3.fromRGB(255, 195, 65) elseif i == 3 then Color3.fromRGB(255, 115, 55) else Color3.fromRGB(255, 42, 65),
+			Material = Enum.Material.Neon,
+			Transparency = 0.38,
 			Shape = Enum.PartType.Cylinder,
+			CanCollide = false,
+			CanQuery = false,
 			Parent = arena,
 		})
-		p:SetAttribute("IsStallSurface", true)
-		p:SetAttribute("StallName", "Cliff Wall")
 	end
+
+	-- Tapered bottom island root spike below kill plane (purely decorative, non-collidable)
+	createPart({
+		Name = "CliffBaseSpike",
+		Size = Vector3.new(26, 90, 90),
+		CFrame = CFrame.new(center.X, center.Y - deckThickness - cliffHeight - 13, center.Z) * CFrame.Angles(0, 0, math.rad(90)),
+		Color = Color3.fromRGB(24, 22, 32),
+		Material = Enum.Material.Rock,
+		Shape = Enum.PartType.Cylinder,
+		CanCollide = false,
+		CanQuery = false,
+		Parent = arena,
+	})
 
 	-- 2. Grand Tournament Floor Inlays, Danger Warning Ring & Golden Tawara Border
 	local ringFolder = Instance.new("Folder")
@@ -554,7 +600,7 @@ function ArenaBuilder.Build(): Folder
 		})
 	end
 
-	-- 3. Four Sleek Perimeter Bounce Stones (set out at Radius 64 so central floor is 100% wide open!)
+	-- 3. Four Sleek Perimeter Bounce Stones (scaled to expanded arena perimeter so center floor stays wide open!)
 	local bounceFolder = Instance.new("Folder")
 	bounceFolder.Name = "BounceRocks"
 	bounceFolder.Parent = arena
@@ -563,9 +609,9 @@ function ArenaBuilder.Build(): Folder
 		local rampIn = createRadialSlab({
 			Name = "BounceRock_In_" .. tostring(i),
 			AngleDeg = angleDeg,
-			Radius = 61,
+			Radius = radius - 34,
 			Y = center.Y + 2.2,
-			Size = Vector3.new(14, 2.4, 10.5),
+			Size = Vector3.new(16, 2.4, 11.5),
 			TiltOutwardDeg = -34,
 			Color = Color3.fromRGB(82, 86, 108),
 			Material = Enum.Material.Slate,
@@ -576,9 +622,9 @@ function ArenaBuilder.Build(): Folder
 		createRadialSlab({
 			Name = "BounceRock_Out_" .. tostring(i),
 			AngleDeg = angleDeg,
-			Radius = 68,
+			Radius = radius - 26,
 			Y = center.Y + 2.2,
-			Size = Vector3.new(14, 2.4, 10.5),
+			Size = Vector3.new(16, 2.4, 11.5),
 			TiltOutwardDeg = 34,
 			Color = Color3.fromRGB(70, 74, 96),
 			Material = Enum.Material.Slate,
@@ -592,162 +638,93 @@ function ArenaBuilder.Build(): Folder
 		end
 	end
 
-	-- 4. Six Iconic Doom Sumo Stall Spots (scaled smoothly around the 92-stud cliffside!)
-	local stallFolder = Instance.new("Folder")
-	stallFolder.Name = "StallSpots"
-	stallFolder.Parent = arena
+	-- 4. Purely Scenic Outer Sky Rocks (STRICTLY non-collidable & non-queryable: going onto them drops straight through!)
+	local outerRocksFolder = Instance.new("Folder")
+	outerRocksFolder.Name = "OuterScenicRocks"
+	outerRocksFolder.Parent = arena
 
-	-- Spot 1: Low Stall
-	local lowStall = createRadialSlab({
-		Name = "LowStall_Main",
+	createRadialSlab({
+		Name = "ScenicRock_1",
 		AngleDeg = 225,
-		Radius = radius + 8,
-		Y = center.Y - 28,
-		Size = Vector3.new(34, 4.5, 18),
-		TiltOutwardDeg = 42,
-		Color = Color3.fromRGB(64, 72, 94),
-		Material = Enum.Material.Rock,
-		IsStall = true,
-		IsBounce = true,
-		StallName = "Low Stall",
-		GlowColor = Color3.fromRGB(80, 175, 255),
-		Parent = stallFolder,
-	})
-	attachSpotLabel(lowStall, "LOW STALL", Color3.fromRGB(80, 175, 255), 10)
-
-	-- Spot 2: Mid Stall
-	local midStall = createRadialSlab({
-		Name = "MidStall_Main",
-		AngleDeg = 20,
-		Radius = radius + 8,
-		Y = center.Y - 15,
+		Radius = radius + 14,
+		Y = center.Y - 34,
 		Size = Vector3.new(30, 4.5, 16),
+		TiltOutwardDeg = 42,
+		Color = Color3.fromRGB(56, 62, 82),
+		Material = Enum.Material.Rock,
+		CanCollide = false,
+		CanQuery = false,
+		Parent = outerRocksFolder,
+	})
+	createRadialSlab({
+		Name = "ScenicRock_2",
+		AngleDeg = 20,
+		Radius = radius + 14,
+		Y = center.Y - 22,
+		Size = Vector3.new(28, 4.5, 15),
 		TiltOutwardDeg = 44,
-		Color = Color3.fromRGB(78, 70, 90),
+		Color = Color3.fromRGB(68, 60, 80),
 		Material = Enum.Material.Rock,
-		IsStall = true,
-		IsBounce = true,
-		StallName = "Mid Stall",
-		GlowColor = Color3.fromRGB(145, 255, 155),
-		Parent = stallFolder,
+		CanCollide = false,
+		CanQuery = false,
+		Parent = outerRocksFolder,
 	})
-	attachSpotLabel(midStall, "MID STALL", Color3.fromRGB(145, 255, 155), 10)
-
-	-- Spot 3: Tall Stall
-	local tallStall = createRadialSlab({
-		Name = "TallStall_Spire",
+	createRadialSlab({
+		Name = "ScenicRock_3",
 		AngleDeg = 292,
-		Radius = radius + 5,
-		Y = center.Y + 5,
-		Size = Vector3.new(22, 6.5, 36),
+		Radius = radius + 12,
+		Y = center.Y - 4,
+		Size = Vector3.new(20, 6.0, 32),
 		TiltOutwardDeg = 60,
-		Color = Color3.fromRGB(88, 76, 86),
+		Color = Color3.fromRGB(76, 66, 78),
 		Material = Enum.Material.Slate,
-		IsStall = true,
-		IsBounce = true,
-		StallName = "Tall Stall",
-		GlowColor = Color3.fromRGB(255, 125, 95),
-		Parent = stallFolder,
+		CanCollide = false,
+		CanQuery = false,
+		Parent = outerRocksFolder,
 	})
 	createRadialSlab({
-		Name = "TallStall_Base",
-		AngleDeg = 292,
-		Radius = radius + 13,
-		Y = center.Y - 13,
-		Size = Vector3.new(24, 5, 16),
-		TiltOutwardDeg = 46,
-		Color = Color3.fromRGB(64, 58, 68),
-		Material = Enum.Material.Rock,
-		IsStall = true,
-		IsBounce = true,
-		StallName = "Tall Stall",
-		Parent = stallFolder,
-	})
-	attachSpotLabel(tallStall, "TALL STALL", Color3.fromRGB(255, 125, 95), 18)
-
-	-- Spot 4: Sunset
-	local sunsetMain = createRadialSlab({
-		Name = "Sunset_Upper",
+		Name = "ScenicRock_4",
 		AngleDeg = 160,
-		Radius = radius + 9,
-		Y = center.Y - 10,
-		Size = Vector3.new(38, 4.5, 17),
+		Radius = radius + 16,
+		Y = center.Y - 16,
+		Size = Vector3.new(34, 4.5, 16),
 		TiltOutwardDeg = 38,
-		Color = Color3.fromRGB(122, 82, 70),
+		Color = Color3.fromRGB(108, 72, 62),
 		Material = Enum.Material.Sandstone,
-		IsStall = true,
-		IsBounce = true,
-		StallName = "Sunset",
-		GlowColor = Color3.fromRGB(255, 185, 70),
-		Parent = stallFolder,
+		CanCollide = false,
+		CanQuery = false,
+		Parent = outerRocksFolder,
 	})
-	createRadialSlab({
-		Name = "Sunset_Lower",
-		AngleDeg = 152,
-		Radius = radius + 17,
-		Y = center.Y - 20,
-		Size = Vector3.new(30, 4, 14),
-		TiltOutwardDeg = 45,
-		Color = Color3.fromRGB(98, 68, 62),
-		Material = Enum.Material.Rock,
-		IsStall = true,
-		IsBounce = true,
-		StallName = "Sunset",
-		Parent = stallFolder,
-	})
-	attachSpotLabel(sunsetMain, "SUNSET", Color3.fromRGB(255, 185, 70), 11)
-
-	-- Spot 5: 4th Line
-	local fourthLineAnchor: Part? = nil
 	for step = 1, 4 do
-		local slab = createRadialSlab({
-			Name = "FourthLine_Tier" .. tostring(step),
+		createRadialSlab({
+			Name = "ScenicSteppingRock_" .. tostring(step),
 			AngleDeg = 55 + (step - 2.5) * 5.5,
-			Radius = radius + 4 + step * 4.5,
-			Y = center.Y - 4 - step * 7.0,
-			Size = Vector3.new(22, 3.6, 11),
+			Radius = radius + 12 + step * 5.5,
+			Y = center.Y - 10 - step * 8.0,
+			Size = Vector3.new(20, 3.6, 10),
 			TiltOutwardDeg = 44 + step * 2,
-			Color = Color3.fromRGB(68 + step * 6, 62 + step * 5, 86),
+			Color = Color3.fromRGB(62 + step * 5, 56 + step * 5, 80),
 			Material = Enum.Material.Basalt,
-			IsStall = true,
-			IsBounce = true,
-			StallName = "4th Line",
-			GlowColor = if step == 4 then Color3.fromRGB(190, 115, 255) else nil,
-			Parent = stallFolder,
+			CanCollide = false,
+			CanQuery = false,
+			Parent = outerRocksFolder,
 		})
-		if step == 2 then
-			fourthLineAnchor = slab
-		end
 	end
-	if fourthLineAnchor then
-		attachSpotLabel(fourthLineAnchor, "4TH LINE", Color3.fromRGB(190, 115, 255), 12)
-	end
-
-	-- Spot 6: Spine Stall
-	local spineAnchor: Part? = nil
 	for seg = 1, 4 do
-		local spinePart = createRadialSlab({
-			Name = "SpineStall_Seg" .. tostring(seg),
+		createRadialSlab({
+			Name = "ScenicSpineRock_" .. tostring(seg),
 			AngleDeg = 112 + (seg - 2.5) * 4.2,
-			Radius = radius + 5 + seg * 6.0,
-			Y = center.Y - 8 - seg * 4.2,
-			Size = Vector3.new(8.2, 4.0, 14),
+			Radius = radius + 12 + seg * 6.5,
+			Y = center.Y - 14 - seg * 5.0,
+			Size = Vector3.new(8.0, 4.0, 13),
 			TiltOutwardDeg = 35,
 			RollDeg = if seg % 2 == 0 then 14 else -14,
-			Color = Color3.fromRGB(84, 72, 96),
+			Color = Color3.fromRGB(76, 66, 88),
 			Material = Enum.Material.Slate,
-			IsStall = true,
-			IsBounce = true,
-			StallName = "Spine Stall",
-			GlowColor = Color3.fromRGB(255, 95, 175),
-			Parent = stallFolder,
+			CanCollide = false,
+			CanQuery = false,
+			Parent = outerRocksFolder,
 		})
-		if seg == 2 then
-			spineAnchor = spinePart
-		end
-	end
-	if spineAnchor then
-		attachSpotLabel(spineAnchor, "SPINE STALL", Color3.fromRGB(255, 95, 175), 12)
 	end
 
 	-- 5. Grand Tournament Landmarks: 4 Colossal Torii Gates, 8 Flaming Braziers & Floating Mountains
@@ -782,11 +759,11 @@ function ArenaBuilder.Build(): Folder
 
 	createPart({
 		Name = "AbyssMist",
-		Size = Vector3.new(820, 2, 820),
+		Size = Vector3.new(1120, 2, 1120),
 		CFrame = CFrame.new(center.X, Constants.KILL_MIST_Y, center.Z),
-		Color = Color3.fromRGB(42, 24, 54),
+		Color = Color3.fromRGB(48, 22, 58),
 		Material = Enum.Material.Neon,
-		Transparency = 0.76,
+		Transparency = 0.72,
 		CanCollide = false,
 		Parent = decorFolder,
 	})
@@ -826,9 +803,42 @@ function ArenaBuilder.Build(): Folder
 		CFrame = CFrame.new(specBase + Vector3.new(0, 16.5, 0)),
 		Color = Color3.fromRGB(32, 30, 42),
 		Material = Enum.Material.Slate,
-		CanCollide = false,
+		CanCollide = true,
 		Parent = arena,
 	})
+
+	-- Fully Sealed Lobby / Spectator Safety Barriers (4 full-height invisible walls + sleek glass railings)
+	-- Prevents lobby players from falling off AND prevents arena fighters from ever getting knocked inside!
+	local lobbyWalls = {
+		{ Name = "LobbyBarrier_N", Size = Vector3.new(38, 17, 1.4), Off = Vector3.new(0, 8.5, -13.5), RailSize = Vector3.new(36, 4.2, 0.35) },
+		{ Name = "LobbyBarrier_S", Size = Vector3.new(38, 17, 1.4), Off = Vector3.new(0, 8.5, 13.5), RailSize = Vector3.new(36, 4.2, 0.35) },
+		{ Name = "LobbyBarrier_W", Size = Vector3.new(1.4, 17, 28), Off = Vector3.new(-18.5, 8.5, 0), RailSize = Vector3.new(0.35, 4.2, 26) },
+		{ Name = "LobbyBarrier_E", Size = Vector3.new(1.4, 17, 28), Off = Vector3.new(18.5, 8.5, 0), RailSize = Vector3.new(0.35, 4.2, 26) },
+	}
+	for _, w in ipairs(lobbyWalls) do
+		createPart({
+			Name = w.Name,
+			Size = w.Size,
+			CFrame = CFrame.new(specBase + w.Off),
+			Color = Color3.fromRGB(120, 215, 255),
+			Material = Enum.Material.SmoothPlastic,
+			Transparency = 1,
+			CanCollide = true,
+			CastShadow = false,
+			Parent = arena,
+		})
+		createPart({
+			Name = w.Name .. "_GlassRail",
+			Size = w.RailSize,
+			CFrame = CFrame.new(specBase + Vector3.new(w.Off.X, 3.2, w.Off.Z)),
+			Color = Color3.fromRGB(110, 215, 255),
+			Material = Enum.Material.Glass,
+			Transparency = 0.62,
+			CanCollide = false,
+			CastShadow = false,
+			Parent = arena,
+		})
+	end
 
 	-- 6. Spawn Points & Default SpawnLocation
 	local spawnFolder = Instance.new("Folder")
@@ -854,8 +864,8 @@ function ArenaBuilder.Build(): Folder
 
 	local defaultSpawn = Instance.new("SpawnLocation")
 	defaultSpawn.Name = "DefaultSpawn"
-	defaultSpawn.Size = Vector3.new(12, 1, 12)
-	defaultSpawn.CFrame = CFrame.new(center + Vector3.new(0, 0.5, 0))
+	defaultSpawn.Size = Vector3.new(14, 1, 14)
+	defaultSpawn.CFrame = CFrame.new(Constants.SPECTATOR_POS + Vector3.new(0, 1.5, 0))
 	defaultSpawn.Transparency = 1
 	defaultSpawn.CanCollide = false
 	defaultSpawn.Anchored = true

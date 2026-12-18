@@ -105,6 +105,10 @@ local function buildDummyRig(slotIndex: number): Model
 	rightLeg.CanCollide = true
 	rightLeg.Parent = model
 
+	for _, limb in ipairs({ hrp, torso, mawashi, head, leftArm, rightArm, leftLeg, rightLeg }) do
+		limb.CollisionGroup = "SumoDummy"
+	end
+
 	for _, limb in ipairs({ torso, mawashi, head, leftArm, rightArm, leftLeg, rightLeg }) do
 		local w = Instance.new("WeldConstraint")
 		w.Part0 = hrp
@@ -203,7 +207,28 @@ function DummyService.Init(onRingOut: (Player?, string) -> ())
 				end
 
 				local hrp = dummy.PrimaryPart
-				if hrp and hrp.Position.Y < Constants.KILL_PLANE_Y then
+				local timedOutOOB = false
+				if hrp then
+					local center = Constants.ARENA_CENTER
+					local flatDist = Vector2.new(hrp.Position.X - center.X, hrp.Position.Z - center.Z).Magnitude
+					local isOOB = (hrp.Position.Y < Constants.OOB_Y_THRESHOLD) or (flatDist > Constants.ARENA_RADIUS + Constants.OOB_RADIUS_BUFFER)
+					if isOOB then
+						local oobTime = (tonumber(dummy:GetAttribute("OOBTime")) or 0) + dt
+						dummy:SetAttribute("OOBTime", oobTime)
+						if oobTime >= 4.0 then
+							timedOutOOB = true
+						end
+						if hrp.Position.Y < center.Y - 4 and flatDist > Constants.ARENA_RADIUS + 1 then
+							local vel = hrp.AssemblyLinearVelocity
+							if vel.Y > -35 then
+								hrp.AssemblyLinearVelocity = Vector3.new(vel.X, -42, vel.Z)
+							end
+						end
+					elseif dummy:GetAttribute("OOBTime") ~= 0 then
+						dummy:SetAttribute("OOBTime", 0)
+					end
+				end
+				if hrp and (hrp.Position.Y < Constants.KILL_PLANE_Y or timedOutOOB) then
 					local slot = dummy:GetAttribute("DummySlot")
 					local lastAttackerId = dummy:GetAttribute("LastAttackerUserId")
 					local lastHitTime = dummy:GetAttribute("LastHitTime")

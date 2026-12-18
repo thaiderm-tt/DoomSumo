@@ -1,9 +1,8 @@
 --!strict
--- Client Skill Input Controller (PC Mouse/Keyboard + Gamepad + Mobile Touch bridge).
--- Handles hold-to-charge Punch, Recovery Slam Leap, Guard, & Ultimate Meteor Targeting Ring.
+-- Client Canon Skill Input Controller (All 35 Anime Fighters)
+-- Completely removes forced Doomfist basekit: every Q / E / F / R dispatches purely by cfg.CastType!
 
 local Players = game:GetService("Players")
-local Workspace = game:GetService("Workspace")
 local UserInputService = game:GetService("UserInputService")
 local GuiService = game:GetService("GuiService")
 local RunService = game:GetService("RunService")
@@ -22,6 +21,7 @@ local movementController: any = nil
 local hudController: any = nil
 local animationController: any = nil
 local vfxController: any = nil
+local soundController: any = nil
 local isShopOpenFn: (() -> boolean)? = nil
 
 local currentCharId: Types.CharacterId = "Luffy"
@@ -42,15 +42,13 @@ local localComboStep = 0
 local lastM1Time = 0
 local m1CooldownUntil = 0
 
--- Charging Punch state
-local isChargingPunch = false
-local punchChargeStart = 0
+-- Chargeable BlitzDash state (ONLY used when cfg.CastType == "BlitzDash" and cfg.Chargeable == true!)
+local activeChargeSlot: string? = nil
+local activeChargeStart = 0
 
--- Ultimate Targeting Ring state
-local isUltTargeting = false
-local ultEndTime = 0
-local ultTargetPos = Vector3.new(0, 100, 0)
-local ultRingPart: Part? = nil
+-- Live aim steering for Continuous Beams / Rapid Barrages
+local ultAimSteerUntil = 0
+local lastUltSteerSend = 0
 
 local function getRoot(): BasePart?
 	local char = localPlayer.Character
@@ -88,75 +86,55 @@ local function isPointerOverGuiButton(): boolean
 	return false
 end
 
-local function destroyUltRing()
-	if ultRingPart then
-		ultRingPart:Destroy()
-		ultRingPart = nil
+local function resolveSlotConfigAndCdKey(def: Types.CharacterDefinition, slot: string): (any, string?)
+	if slot == "Punch" then
+		return def.Skills.Punch, "PunchCooldown"
+	elseif slot == "Slam" then
+		return def.Skills.Slam, "SlamCooldown"
+	elseif slot == "Guard" then
+		return def.Skills.Guard, "GuardCooldown"
+	elseif slot == "Ultimate" then
+		return def.Skills.Ultimate, nil
 	end
+	return nil, nil
 end
 
-local function ensureUltRing(color: Color3, radius: number): Part
-	if ultRingPart and ultRingPart.Parent then
-		return ultRingPart
+local function faceFlatDirection(root: BasePart, dir: Vector3): Vector3
+	local flat = Vector3.new(dir.X, 0, dir.Z)
+	if flat.Magnitude < 0.05 then
+		flat = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
 	end
-	local p = Instance.new("Part")
-	p.Name = "UltTargetRing"
-	p.Size = Vector3.new(0.4, radius * 2, radius * 2)
-	p.Shape = Enum.PartType.Cylinder
-	p.Color = color
-	p.Material = Enum.Material.Neon
-	p.Transparency = 0.52
-	p.Anchored = true
-	p.CanCollide = false
-	p.CanQuery = false
-	p.CastShadow = false
-	p.Parent = Workspace
-	ultRingPart = p
-	return p
+	flat = if flat.Magnitude < 0.05 then Vector3.new(0, 0, -1) else flat.Unit
+	root.CFrame = CFrame.lookAt(root.Position, root.Position + flat)
+	return flat
 end
 
-local function confirmUltimateDrop()
-	if not isUltTargeting then
+local function releaseChargeBlitz()
+	local slot = activeChargeSlot
+	if not slot then
 		return
 	end
-	isUltTargeting = false
-	destroyUltRing()
-	if hudController then
-		hudController.SetUltTargeting(false)
-	end
-	local char = localPlayer.Character
-	if animationController and char then
-		animationController.SetLoop(char, nil, currentCharId)
-		animationController.PlayAction(char, "UltImpact", currentCharId)
-	end
-	if movementController then
-		movementController.ExitUltHover(ultTargetPos)
-	end
-	Remotes.Get().UseSkill:FireServer("Ultimate", {
-		Phase = "Impact",
-		Position = ultTargetPos,
-	})
-end
-
-local function releasePunch()
-	if not isChargingPunch then
-		return
-	end
-	isChargingPunch = false
+	activeChargeSlot = nil
 	if movementController then
 		movementController.SetCharging(false)
 	end
 	if hudController then
 		hudController.SetChargeBar(false)
 	end
+	if soundController then
+		soundController.StopChargeLoop()
+	end
 
 	local def = CharacterConfig.Get(currentCharId)
-	local cfg = def.Skills.Punch
-	local held = os.clock() - punchChargeStart
-	local alpha = math.clamp(held / cfg.MaxChargeTime, 0, 1)
+	local cfg = resolveSlotConfigAndCdKey(def, slot)
+	if not cfg then
+		return
+	end
+	local held = os.clock() - activeChargeStart
+	local alpha = math.clamp(held / (cfg.MaxChargeTime or 1.0), 0, 1)
 
 	local aimDir = cameraController.GetAimDirection()
-	local flatAim = Vector3.new(aimDir.X, aimDir.Y * 0.45, aimDir.Z)
+	local flatAim = Vector3.new(aimDir.X, aimDir.Y * 0.4, aimDir.Z)
 	if flatAim.Magnitude < 0.05 then
 		local root = getRoot()
 		flatAim = if root then root.CFrame.LookVector else Vector3.new(0, 0, -1)
@@ -166,30 +144,34 @@ local function releasePunch()
 	local char = localPlayer.Character
 	if animationController and char then
 		animationController.SetLoop(char, nil, currentCharId)
-		animationController.PlayAction(char, "PunchDash", currentCharId, cfg.DashTime)
+		animationController.PlayAction(char, "PunchDash", currentCharId, cfg.DashTime or 0.33)
 	end
 
-	local speed = cfg.MinSpeed + (cfg.MaxSpeed - cfg.MinSpeed) * alpha
-	Remotes.Get().UseSkill:FireServer("Punch", {
+	local minSpd = cfg.MinSpeed or 74
+	local maxSpd = cfg.MaxSpeed or 128
+	local speed = minSpd + (maxSpd - minSpd) * alpha
+	local dashTime = cfg.DashTime or 0.33
+
+	Remotes.Get().UseSkill:FireServer(slot, {
 		Phase = "Start",
 		Direction = flatAim,
 		ChargeAlpha = alpha,
 	})
 
-	movementController.StartDash(flatAim, speed, cfg.DashTime, function(dir: Vector3, impactPos: Vector3?)
-		Remotes.Get().UseSkill:FireServer("Punch", {
+	movementController.StartDash(flatAim, speed, dashTime, function(dir: Vector3, impactPos: Vector3?)
+		Remotes.Get().UseSkill:FireServer(slot, {
 			Phase = "HitCheck",
 			Direction = dir,
 			ChargeAlpha = alpha,
 			ImpactPosition = impactPos,
 		})
-	end, cfg.HitboxRadius)
+	end, cfg.HitboxRadius or 8.0)
 end
 
 local function tryBasicComboAttack()
 	local root = getRoot()
 	local char = localPlayer.Character
-	if not root or not char or isChargingPunch or isUltTargeting then
+	if not root or not char or activeChargeSlot or os.clock() < ultAimSteerUntil then
 		return
 	end
 	if movementController and movementController.IsInMovementLock() then
@@ -207,19 +189,21 @@ local function tryBasicComboAttack()
 	localComboStep = (localComboStep % 4) + 1
 	lastM1Time = now
 	local isFinisher = (localComboStep == 4)
-	m1CooldownUntil = now + (if isFinisher then Constants.M1_FINISHER_COOLDOWN else Constants.M1_SWING_COOLDOWN)
+	local def = CharacterConfig.Get(currentCharId)
+	local basicCfg = def.Skills.Basic
+	m1CooldownUntil = now + (if isFinisher then basicCfg.FinisherCooldown else basicCfg.SwingCooldown)
 
 	local aimDir = cameraController.GetAimDirection()
-	local flatAim = Vector3.new(aimDir.X, 0, aimDir.Z)
-	if flatAim.Magnitude > 0.05 then
-		root.CFrame = CFrame.lookAt(root.Position, root.Position + flatAim.Unit)
-	end
+	faceFlatDirection(root, aimDir)
 
 	if animationController then
 		animationController.PlayAction(char, "M1_" .. tostring(localComboStep), currentCharId)
 	end
 	if vfxController then
 		vfxController.PlayLocalM1Swing(char, currentCharId, localComboStep, aimDir)
+	end
+	if soundController then
+		soundController.PlayM1Swing(currentCharId, localComboStep, root.Position, true)
 	end
 	if movementController then
 		movementController.ApplyMicroLunge(aimDir, if isFinisher then 32 else 18)
@@ -242,96 +226,276 @@ function SkillController.TriggerSkill(slot: string, isDown: boolean)
 	if not root then
 		return
 	end
+	local char = localPlayer.Character
 	local def = CharacterConfig.Get(currentCharId)
-
-	-- If hovering in Ultimate, M1 or R triggers the drop immediately
-	if isUltTargeting then
-		if isDown and (slot == "Basic" or slot == "Ultimate") then
-			confirmUltimateDrop()
-		end
-		return
-	end
 
 	if slot == "Basic" then
 		holdingM1 = isDown
 		if isDown then
 			tryBasicComboAttack()
 		end
-	elseif slot == "Punch" then
-		if isDown then
-			if (tonumber(currentCombatState.PunchCooldown) or 0) <= 0.1 and not isChargingPunch then
-				isChargingPunch = true
-				punchChargeStart = os.clock()
+		return
+	end
+
+	local cfg, cdKey = resolveSlotConfigAndCdKey(def, slot)
+	if not cfg then
+		return
+	end
+	local isUlt = (slot == "Ultimate")
+	local castType: string = cfg.CastType or "BlitzDash"
+
+	-- Release Chargeable BlitzDash
+	if not isDown then
+		if activeChargeSlot == slot then
+			releaseChargeBlitz()
+		end
+		return
+	end
+
+	-- Cooldown / Ult Charge check
+	if isUlt then
+		if (tonumber(currentCombatState.UltCharge) or 0) < 100 then
+			return
+		end
+		activeChargeSlot = nil
+		if soundController then
+			soundController.StopChargeLoop()
+		end
+		if movementController then
+			movementController.SetCharging(false)
+		end
+		if hudController then
+			hudController.SetChargeBar(false)
+		end
+	else
+		if cdKey and (tonumber(currentCombatState[cdKey]) or 0) > 0.1 then
+			return
+		end
+	end
+
+	local aimDir = cameraController.GetAimDirection()
+	local flatAim = faceFlatDirection(root, aimDir)
+	local aimPoint = cameraController.GetAimRaycast(cfg.Range or 58)
+	local now = os.clock()
+
+	-- ---------------------------------------------------------------------
+	-- Dispatch purely by Canon CastType!
+	-- ---------------------------------------------------------------------
+	if castType == "BlitzDash" then
+		if isUlt and cfg.Style == "LightningDragon" then
+			if animationController and char then
+				animationController.SetLoop(char, nil, currentCharId)
+				animationController.PlayAction(char, "UltLightningBlitz", currentCharId, 1.35)
+			end
+			if movementController then
+				movementController.SetUltCastSlow(0.35, 14)
+			end
+			ultAimSteerUntil = now + 1.25
+			Remotes.Get().UseSkill:FireServer(slot, { Phase = "Cast", Direction = flatAim, AimPoint = aimPoint })
+			return
+		end
+
+		if cfg.Chargeable == true and not isUlt then
+			if not activeChargeSlot then
+				activeChargeSlot = slot
+				activeChargeStart = now
 				if movementController then
 					movementController.SetCharging(true)
 				end
-				local char = localPlayer.Character
 				if animationController and char then
 					animationController.SetLoop(char, "PunchCharge", currentCharId, 0)
 				end
 				if hudController then
 					hudController.SetChargeBar(true, 0)
 				end
-				Remotes.Get().UseSkill:FireServer("Punch", { Phase = "ChargeStart" })
-			end
-		else
-			releasePunch()
-		end
-	elseif slot == "Slam" then
-		if isDown and (tonumber(currentCombatState.SlamCooldown) or 0) <= 0.1 then
-			local aimDir = cameraController.GetAimDirection()
-			local cfg = def.Skills.Slam
-			local char = localPlayer.Character
-			if animationController and char then
-				animationController.SetLoop(char, "SlamLeap", currentCharId, 0, 1.6)
-			end
-			Remotes.Get().UseSkill:FireServer("Slam", {
-				Phase = "Launch",
-				Direction = aimDir,
-			})
-			movementController.StartSlamLeap(cfg.LaunchUp, cfg.LaunchForward, aimDir, function(impactPos: Vector3)
-				Remotes.Get().UseSkill:FireServer("Slam", {
-					Phase = "Impact",
-					Position = impactPos,
-				})
-			end)
-		end
-	elseif slot == "Guard" then
-		if isDown and (tonumber(currentCombatState.GuardCooldown) or 0) <= 0.1 then
-			local cfg = def.Skills.Guard
-			if movementController then
-				movementController.SetGuarding(true)
-			end
-			local char = localPlayer.Character
-			if animationController and char then
-				animationController.SetLoop(char, "Guard", currentCharId, 0, cfg.Duration)
-			end
-			Remotes.Get().UseSkill:FireServer("Guard", {})
-			task.delay(cfg.Duration, function()
-				if movementController then
-					movementController.SetGuarding(false)
+				if soundController then
+					soundController.StartChargeLoop(currentCharId)
 				end
-			end)
+				Remotes.Get().UseSkill:FireServer(slot, { Phase = "ChargeStart" })
+			end
+			return
 		end
-	elseif slot == "Ultimate" then
-		if isDown and (tonumber(currentCombatState.UltCharge) or 0) >= 100 then
-			isChargingPunch = false
-			if movementController then
-				movementController.SetCharging(false)
-			end
-			if hudController then
-				hudController.SetChargeBar(false)
-			end
-			isUltTargeting = true
-			ultEndTime = os.clock() + def.Skills.Ultimate.AirDuration
-			ultTargetPos = root.Position
-			local char = localPlayer.Character
+
+		-- Instant non-chargeable BlitzDash (Zenitsu Thunderclap, Zoro Oni Giri, Sukuna Cleave, etc.)
+		if animationController and char then
+			animationController.PlayAction(char, "PunchDash", currentCharId, cfg.DashTime or 0.30)
+		end
+		local speed = cfg.MaxSpeed or 136
+		local dashTime = cfg.DashTime or 0.30
+		Remotes.Get().UseSkill:FireServer(slot, { Phase = "Start", Direction = flatAim, ChargeAlpha = 1.0 })
+		movementController.StartDash(flatAim, speed, dashTime, function(dir: Vector3, impactPos: Vector3?)
+			Remotes.Get().UseSkill:FireServer(slot, {
+				Phase = "HitCheck",
+				Direction = dir,
+				ChargeAlpha = 1.0,
+				ImpactPosition = impactPos,
+			})
+		end, cfg.HitboxRadius or 8.0)
+	elseif castType == "MeleeFlow" then
+		local steps = cfg.FlowSteps or 4
+		local stepSpd = cfg.FlowSpeed or 50
+		local stepInterval = 0.21
+		Remotes.Get().UseSkill:FireServer(slot, { Phase = "Start", Direction = flatAim, AimPoint = aimPoint })
+		movementController.StartMeleeFlow(steps, stepSpd, stepInterval, function(stepIdx: number, dir: Vector3, pos: Vector3)
+			Remotes.Get().UseSkill:FireServer(slot, {
+				Phase = "FlowStep",
+				StepIndex = stepIdx,
+				TotalSteps = steps,
+				Direction = dir,
+				Position = pos,
+			})
+		end, function(dir: Vector3, pos: Vector3)
+			Remotes.Get().UseSkill:FireServer(slot, { Phase = "Finish", Direction = dir, Position = pos })
+		end)
+	elseif castType == "DragonCharge" then
+		local dist = cfg.Range or 54
+		local speed = if isUlt then 86 else 98
+		local dur = math.clamp(dist / speed, 0.34, 0.92)
+		local weave = cfg.WeaveAmp or 0
+		if animationController and char then
+			animationController.SetLoop(char, nil, currentCharId)
+			animationController.PlayAction(char, "PunchDash", currentCharId, dur)
+		end
+		Remotes.Get().UseSkill:FireServer(slot, { Phase = "Start", Direction = flatAim, Duration = dur })
+		movementController.StartDragonCharge(flatAim, speed, dur, weave, function(dir: Vector3, pos: Vector3)
+			Remotes.Get().UseSkill:FireServer(slot, { Phase = "ChargeTick", Direction = dir, Position = pos })
+		end, function(dir: Vector3, pos: Vector3)
 			if animationController and char then
-				animationController.SetLoop(char, "UltHover", currentCharId, 0, def.Skills.Ultimate.AirDuration + 0.5)
+				animationController.PlayAction(char, "M1_4", currentCharId)
 			end
-			movementController.EnterUltHover()
-			Remotes.Get().UseSkill:FireServer("Ultimate", { Phase = "Start" })
+			Remotes.Get().UseSkill:FireServer(slot, { Phase = "Finish", Direction = dir, Position = pos })
+		end)
+	elseif castType == "ODMGrapple" then
+		local okG, anchorPt = movementController.StartODMGrapple(aimDir, function(arrivePos: Vector3)
+			if animationController and char then
+				animationController.PlayAction(char, "GuardSweep", currentCharId)
+			end
+			Remotes.Get().UseSkill:FireServer(slot, { Phase = "Impact", Position = arrivePos })
+		end)
+		if okG then
+			if animationController and char then
+				animationController.PlayAction(char, "CastGrapple", currentCharId, 0.38)
+			end
+			Remotes.Get().UseSkill:FireServer(slot, {
+				Phase = "Start",
+				Direction = flatAim,
+				AimPoint = anchorPt or aimPoint,
+			})
 		end
+	elseif castType == "AirLaunch" then
+		movementController.ApplyAirBoost(aimDir, cfg.LaunchUp or 66, cfg.LaunchForward or 52)
+		if animationController and char then
+			animationController.PlayAction(char, "CastAirBoost", currentCharId, 0.52)
+		end
+		Remotes.Get().UseSkill:FireServer(slot, { Phase = "Cast", Direction = flatAim })
+	elseif castType == "TeleportSwap" then
+		local swap = cfg.SwapTarget == true
+		local okTP, targetPos, tpDir = movementController.TryTeleportBehindTarget(aimDir, cfg.Range or 52, swap)
+		if animationController and char then
+			animationController.SetLoop(char, nil, currentCharId)
+			animationController.PlayAction(char, "TeleportKick", currentCharId)
+		end
+		Remotes.Get().UseSkill:FireServer(slot, {
+			Phase = "Cast",
+			TargetPosition = targetPos,
+			Direction = tpDir or flatAim,
+			FoundTarget = okTP,
+		})
+	elseif castType == "EnergyBeam" then
+		if isUlt then
+			if animationController and char then
+				animationController.SetLoop(char, nil, currentCharId)
+				animationController.PlayAction(char, "UltBeamCharge", currentCharId, 0.60)
+				task.delay(0.58, function()
+					local curChar = localPlayer.Character
+					if animationController and curChar then
+						animationController.PlayAction(curChar, "UltBeamFire", currentCharId, 1.40)
+					end
+				end)
+			end
+			if movementController then
+				movementController.SetUltCastSlow(2.0, 4)
+			end
+			ultAimSteerUntil = now + 1.92
+		else
+			if animationController and char then
+				animationController.PlayAction(char, "CastBeam", currentCharId, 0.55)
+			end
+		end
+		Remotes.Get().UseSkill:FireServer(slot, { Phase = "Cast", Direction = flatAim, AimPoint = aimPoint })
+	elseif castType == "RapidBarrage" then
+		if animationController and char then
+			animationController.SetLoop(char, nil, currentCharId)
+			animationController.PlayAction(char, if isUlt then "UltBarrage" else "GuardVolley", currentCharId, if isUlt then 1.95 else 0.85)
+		end
+		if isUlt then
+			if movementController then
+				movementController.SetUltCastSlow(1.85, 10)
+			end
+			ultAimSteerUntil = now + 1.55
+		end
+		Remotes.Get().UseSkill:FireServer(slot, { Phase = "Cast", Direction = flatAim, AimPoint = aimPoint })
+	elseif castType == "EnergyOrb" or castType == "FlameArrow" or castType == "HomingDisc" then
+		if animationController and char then
+			animationController.PlayAction(char, if isUlt then "UltThrow" else "CastOrb", currentCharId, if isUlt then 0.90 else 0.55)
+		end
+		if isUlt and movementController then
+			movementController.SetUltCastSlow(0.65, 12)
+		end
+		Remotes.Get().UseSkill:FireServer(slot, { Phase = "Cast", Direction = flatAim, AimPoint = aimPoint })
+	elseif castType == "GravityVortex" or castType == "SummonEntity" or castType == "TetherYank" then
+		if animationController and char then
+			animationController.PlayAction(char, "CastSummon", currentCharId, 0.65)
+		end
+		if isUlt and movementController then
+			movementController.SetUltCastSlow(1.2, 8)
+		end
+		Remotes.Get().UseSkill:FireServer(slot, { Phase = "Cast", Direction = flatAim, AimPoint = aimPoint })
+	elseif castType == "FlyingSlash" or castType == "SpinAoE" then
+		if animationController and char then
+			animationController.PlayAction(char, if castType == "SpinAoE" then "GuardSweep" else "CastSlash", currentCharId, 0.58)
+		end
+		Remotes.Get().UseSkill:FireServer(slot, { Phase = "Cast", Direction = flatAim, AimPoint = aimPoint })
+	elseif castType == "InfinityShield" or castType == "CounterStance" then
+		if movementController then
+			movementController.SetGuarding(true)
+		end
+		local dur = cfg.Duration or 1.5
+		if animationController and char then
+			animationController.PlayAction(char, "CastInfinity", currentCharId, 0.55)
+			animationController.SetLoop(char, "Guard", currentCharId, 0, dur)
+		end
+		Remotes.Get().UseSkill:FireServer(slot, { Phase = "Cast", Direction = flatAim })
+		task.delay(dur, function()
+			if movementController then
+				movementController.SetGuarding(false)
+			end
+		end)
+	elseif castType == "ConquerorPulse" or castType == "HealRoar" then
+		if animationController and char then
+			animationController.PlayAction(char, "GuardBurst", currentCharId, 0.65)
+		end
+		Remotes.Get().UseSkill:FireServer(slot, { Phase = "Cast", Direction = flatAim })
+	elseif castType == "DomainExpansion" then
+		if animationController and char then
+			animationController.SetLoop(char, nil, currentCharId)
+			animationController.PlayAction(char, "UltDomain", currentCharId, 1.80)
+		end
+		if movementController then
+			movementController.SetUltCastSlow(1.70, 6)
+		end
+		Remotes.Get().UseSkill:FireServer(slot, { Phase = "Cast", Direction = flatAim, AimPoint = aimPoint })
+	elseif castType == "SkyMeteor" then
+		if animationController and char then
+			animationController.SetLoop(char, nil, currentCharId)
+			animationController.PlayAction(char, "UltMeteor", currentCharId, if isUlt then 1.35 else 0.70)
+		end
+		if isUlt and movementController then
+			movementController.SetUltCastSlow(1.20, 8)
+		end
+		Remotes.Get().UseSkill:FireServer(slot, { Phase = "Cast", Direction = flatAim, AimPoint = aimPoint })
+	else
+		Remotes.Get().UseSkill:FireServer(slot, { Phase = "Cast", Direction = flatAim, AimPoint = aimPoint })
 	end
 end
 
@@ -353,13 +517,15 @@ function SkillController.Init(
 	animCtrl: any,
 	vfxCtrl: any,
 	onToggleShop: () -> (),
-	checkShopOpen: (() -> boolean)?
+	checkShopOpen: (() -> boolean)?,
+	sndCtrl: any?
 )
 	cameraController = camCtrl
 	movementController = moveCtrl
 	hudController = hudCtrl
 	animationController = animCtrl
 	vfxController = vfxCtrl
+	soundController = sndCtrl
 	isShopOpenFn = checkShopOpen
 
 	local function canFireM1FromMouse(): boolean
@@ -375,7 +541,6 @@ function SkillController.Init(
 		return true
 	end
 
-	-- Un-blockable M1 via both InputBegan (ignoring false ClickToMove gameProcessed!) and Mouse.Button1Down
 	UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 then
 			if canFireM1FromMouse() then
@@ -422,18 +587,21 @@ function SkillController.Init(
 			SkillController.TriggerSkill("Basic", false)
 		elseif input.KeyCode == Enum.KeyCode.Q or input.KeyCode == Enum.KeyCode.ButtonL2 then
 			SkillController.TriggerSkill("Punch", false)
+		elseif input.KeyCode == Enum.KeyCode.E or input.KeyCode == Enum.KeyCode.ButtonL1 then
+			SkillController.TriggerSkill("Slam", false)
+		elseif input.KeyCode == Enum.KeyCode.F or input.KeyCode == Enum.KeyCode.ButtonR1 then
+			SkillController.TriggerSkill("Guard", false)
 		end
 	end)
 
 	UserInputService.WindowFocusReleased:Connect(function()
 		holdingM1 = false
-		if isChargingPunch then
-			releasePunch()
+		if activeChargeSlot then
+			releaseChargeBlitz()
 		end
 	end)
 
 	RunService.RenderStepped:Connect(function(dt: number)
-		-- Local smooth cooldown countdown between server sync ticks
 		for _, cdKey in ipairs({ "PunchCooldown", "SlamCooldown", "GuardCooldown" }) do
 			local cur = tonumber(currentCombatState[cdKey]) or 0
 			if cur > 0 then
@@ -445,10 +613,11 @@ function SkillController.Init(
 			tryBasicComboAttack()
 		end
 
-		if isChargingPunch then
+		if activeChargeSlot then
 			local def = CharacterConfig.Get(currentCharId)
-			local held = os.clock() - punchChargeStart
-			local alpha = math.clamp(held / def.Skills.Punch.MaxChargeTime, 0, 1)
+			local cfg = resolveSlotConfigAndCdKey(def, activeChargeSlot)
+			local maxT = (cfg and cfg.MaxChargeTime) or 1.0
+			local alpha = math.clamp((os.clock() - activeChargeStart) / maxT, 0, 1)
 			local char = localPlayer.Character
 			if animationController and char then
 				animationController.SetLoop(char, "PunchCharge", currentCharId, alpha)
@@ -458,18 +627,20 @@ function SkillController.Init(
 			end
 		end
 
-		if isUltTargeting then
-			local now = os.clock()
-			if now >= ultEndTime then
-				confirmUltimateDrop()
-				return
-			end
-			local def = CharacterConfig.Get(currentCharId)
-			ultTargetPos = cameraController.GetAimRaycast(180)
-			local ring = ensureUltRing(def.PrimaryColor, def.Skills.Ultimate.Radius)
-			ring.CFrame = CFrame.new(ultTargetPos + Vector3.new(0, 0.35, 0)) * CFrame.Angles(0, 0, math.rad(90))
-			if hudController then
-				hudController.SetUltTargeting(true, ultEndTime - now)
+		local now = os.clock()
+		if now < ultAimSteerUntil then
+			local root = getRoot()
+			local aimDir = cameraController.GetAimDirection()
+			local flat = Vector3.new(aimDir.X, 0, aimDir.Z)
+			if flat.Magnitude > 0.05 then
+				flat = flat.Unit
+				if root then
+					root.CFrame = CFrame.lookAt(root.Position, root.Position + flat)
+				end
+				if now - lastUltSteerSend >= 0.10 then
+					lastUltSteerSend = now
+					Remotes.Get().UltMove:FireServer(flat)
+				end
 			end
 		end
 	end)

@@ -16,3 +16,8 @@ DoomSumo_v*.rbxl
 Thumbs.db
 desktop.ini
 .vscode/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo

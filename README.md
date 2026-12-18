@@ -1,8 +1,8 @@
 # Anime Doom Sumo (Roblox)
 
-โปรเจกต์เกม **Roblox Arena Knockout** ที่ผสานกลไกการเคลื่อนไหวระดับโปรของโหมด **Doom Sumo** (จาก Overwatch Custom Game) เข้ากับ **อาวุธและชุดสกิลตัวละครอนิเมะ** (**Monkey D. Luffy**, **Son Goku**, **Naruto Uzumaki**) โดยสวมใส่อุปกรณ์และออร่าบน Avatar ของผู้เล่นเองโดยตรง (รองรับทั้ง **R15** และ **R6** ไม่เปลี่ยน Morph)
+โปรเจกต์เกม **Roblox Arena Knockout** ที่ผสานกลไกการเคลื่อนไหวระดับโปรของโหมด **Doom Sumo** (จาก Overwatch Custom Game) เข้ากับ **อาวุธและชุดสกิลตัวละครอนิเมะ 35 ตัว จาก 8 แฟรนไชส์** (One Piece, Dragon Ball, Naruto, Jujutsu Kaisen, Demon Slayer, Hunter x Hunter, Bleach, Attack on Titan) โดยสวมใส่อุปกรณ์และออร่าบน Avatar ของผู้เล่นเองโดยตรง (รองรับทั้ง **R15** และ **R6** ไม่เปลี่ยน Morph)
 
-> เอกสารออกแบบเกมฉบับเต็ม: [docs/GDD.md](docs/GDD.md)
+> เอกสารออกแบบเกมฉบับเต็ม: [docs/GDD.md](docs/GDD.md) | รายการโมเดล 3D: [assets_fbx/MODEL_MANIFEST.md](assets_fbx/MODEL_MANIFEST.md)
 
 ---
 
@@ -16,9 +16,14 @@
 - **Combat & Knockback Scaling**
   - ระบบแรงกระเด็นแบบ Smash/Sumo (`Constants.ComputeKnockbackMult`) ยิ่ง HP เหลือน้อย ยิ่งกระเด็นไกล
   - ชุดสกิลครบ 5 ช่อง: Basic Attack (`M1` Combo), Charged Punch Dash (`Q / M2`), Recovery Slam (`E`), Guard & Empowered State (`F`), และ Ultimate (`R`)
-- **3 Playable Anime Kits & Shop Progression**
-  - **Luffy** (Starter ฟรี), **Goku**, และ **Naruto** พร้อมโมเดลอาวุธติด Avatar (`WeaponService.luau`) และ VFX เฉพาะตัว
+- **35 Playable Anime Fighters & Shop Progression**
+  - ตัวละครอนิเมะให้ปลดล็อกและสลับเล่นครบ **35 ตัว** จาก **8 แฟรนไชส์** (One Piece, Dragon Ball, Naruto, Jujutsu Kaisen, Demon Slayer, Hunter x Hunter, Bleach, Attack on Titan) พร้อมโมเดลอาวุธติด Avatar (`WeaponService.luau`) และ VFX เฉพาะตัว
   - ร้านค้าในเกม (`ShopUI.luau` / `ShopService.luau`) รองรับการปลดล็อกด้วย Coins และ Robux GamePass พร้อมบันทึกข้อมูลด้วย DataStore (`PlayerDataService.luau`)
+- **Title Menu & Audio System**
+  - หน้าเมนูเริ่มต้น (`TitleMenuUI.luau`) และระบบเสียงประกอบ/เอฟเฟกต์ (`SoundController.luau`)
+- **3D Skill Models & Blender Sculpt Pipeline**
+  - สร้างโมเดลสกิล 3D แบบ Procedural (`SkillModelBuilder.luau`) พร้อมตัวเชื่อมอัปเกรดเป็น MeshPart (`MeshAssetRegistry.luau`)
+  - ไฟล์โมเดล 3D `.fbx` ที่ปั้นด้วย Blender รวม **30 ไฟล์** (อาวุธ 16 + สกิล 14) ใน `assets_fbx/` ([assets_fbx/MODEL_MANIFEST.md](assets_fbx/MODEL_MANIFEST.md)) และสคริปต์ Python สำหรับปั้นโมเดลใน `tools/`
 - **Solo Practice & Multiplayer Round Loop**
   - เข้าเล่นคนเดียวได้ทันทีด้วย **Solo Practice Mode** พร้อม **Training Dummies** (`DummyService.luau`)
   - เมื่อมีผู้เล่นตั้งแต่ 2 คนขึ้นไป ระบบจะสลับเข้าสู่ลูปการแข่งขัน Sumo Round เต็มรูปแบบ (`RoundService.luau`)
@@ -32,7 +37,7 @@
 - **Language**: Luau (`--!strict` type checking)
 - **Sync / Build Tool**: Rojo (`default.project.json`)
 - **Engine**: Roblox Studio
-- **3D Assets**: Blender (`.blend` / `.fbx`)
+- **3D Assets & Pipeline**: Blender (`.blend` / `.fbx`) + Python (Blender scripting)
 - **Architecture**: Client-Server Authoritative Architecture (`src/shared`, `src/server`, `src/client`)
 
 ---
@@ -64,11 +69,23 @@ DoomSumo/
 │   └── blender/
 │       ├── DoomSumo_TournamentKit.blend
 │       └── DoomSumo_TournamentKit.fbx
+├── assets_fbx/
+│   ├── AnimeDoomSumo_AllModels.blend
+│   ├── MODEL_MANIFEST.md              # รายการโมเดล 3D และวิธี Import เข้า Studio
+│   ├── weapons/                       # 16 sculpted weapon .fbx files
+│   └── skills/                        # 14 sculpted skill .fbx files
+├── tools/                             # Blender Python sculpt scripts
+│   ├── blender_sculpt_lib.py
+│   ├── blender_sculpt_weapons.py
+│   ├── blender_sculpt_skills.py
+│   ├── blender_sculpt_skills_p1.py
+│   └── blender_sculpt_skills_p2.py
 └── src/
     ├── shared/                        # ReplicatedStorage.Shared
     │   ├── Types.luau
     │   ├── Constants.luau
     │   ├── CharacterConfig.luau
+    │   ├── MeshAssetRegistry.luau
     │   └── Remotes.luau
     ├── server/                        # ServerScriptService.Server
     │   ├── ArenaBuilder.luau
@@ -84,6 +101,9 @@ DoomSumo/
         ├── CameraController.luau
         ├── MovementController.luau
         ├── SkillController.luau
+        ├── SkillModelBuilder.luau
+        ├── SoundController.luau
+        ├── TitleMenuUI.luau
         ├── VFXController.luau
         ├── HUDController.luau
         ├── ShopUI.luau
@@ -97,7 +117,7 @@ DoomSumo/
 ### Option A: Open directly in Roblox Studio
 1. เปิดไฟล์ `DoomSumo.rbxl` ด้วย **Roblox Studio**
 2. กด **Play (F5)** เพื่อเข้าทดสอบใน **Solo Practice Mode** ทันที
-3. **ทดสอบระบบร้านค้าใน Studio**: กด `B` (หรือปุ่ม `[B] Shop`) แล้วใช้ปุ่ม **`[Studio] +1,000 Coins`** (แสดงเฉพาะใน Roblox Studio) เพื่อลองปลดล็อกและสลับเล่น **Luffy**, **Goku**, และ **Naruto**
+3. **ทดสอบระบบร้านค้าใน Studio**: กด `B` (หรือปุ่ม `[B] Shop`) เพื่อทดลองปลดล็อกและสลับเล่นตัวละครทั้ง 35 ตัว (ใช้ปุ่ม Studio เฉพาะตอนรันใน Roblox Studio)
 4. **ทดสอบ Multiplayer Round**: ไปที่แท็บ **Test -> Clients and Servers** เลือก `2 Players` แล้วกด **Start**
 
 ### Option B: Live Sync with Rojo
@@ -108,5 +128,5 @@ DoomSumo/
 2. เปิดปลั๊กอิน **Rojo** ใน Roblox Studio แล้วกด **Connect** เพื่อซิงก์ไฟล์จาก `src/` แบบเรียลไทม์
 
 ### Publishing Notes
-- ตั้งค่า GamePass ID สำหรับ **Goku** และ **Naruto** ใน [src/shared/CharacterConfig.luau](src/shared/CharacterConfig.luau) (`Characters.Goku.GamePassId` และ `Characters.Naruto.GamePassId`)
+- ตั้งค่า GamePass ID สำหรับตัวละครที่ต้องการขายใน [src/shared/CharacterConfig.luau](src/shared/CharacterConfig.luau) (`GamePassId`)
 - เปิด **Game Settings -> Security -> Enable Studio Access to API Services** หากต้องการทดสอบการบันทึกข้อมูล DataStore ใน Studio

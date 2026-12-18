@@ -43,7 +43,7 @@ DummyService.Init(function(killer: Player?, dummyName: string)
 end)
 
 CombatService.Init(PlayerDataService, WeaponService, DummyService)
-ShopService.Init(PlayerDataService, WeaponService, CombatService, RoundService.CanSwapWeaponLive)
+ShopService.Init(PlayerDataService, WeaponService, CombatService, RoundService.CanSwapCharacter)
 RoundService.Init(ArenaBuilder, PlayerDataService, WeaponService, CombatService, DummyService)
 
 -- 3. Equip avatar weapon & apply movement stats whenever a player character spawns

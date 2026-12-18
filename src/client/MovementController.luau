@@ -9,6 +9,7 @@ local UserInputService = game:GetService("UserInputService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local Constants = require(ReplicatedStorage.Shared.Constants)
+local CharacterConfig = require(ReplicatedStorage.Shared.CharacterConfig)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 
 local MovementController = {}
@@ -20,15 +21,16 @@ local vfxController: any = nil
 local animationController: any = nil
 local currentCharacterId: any = "Luffy"
 
--- Sprint & WalkSpeed state
-local holdingCtrlSprint = false
-local doubleTapSprint = false
-local mobileSprintToggle = false
-local lastWTapTime = 0
+-- Sprint & WalkSpeed state (LeftShift sprint + optional Toggle mode in Settings; double-tap W removed!)
+local holdingShiftSprint = false
+local shiftToggleMode = false
+local sprintToggledOn = false
+local holdingSpaceClimb = false
 local isSprintingActive = false
 local isChargingState = false
 local isGuardingState = false
 local lastSprintDustTime = 0
+local lastShieldBreakSent = 0
 
 -- Movement state flags
 local isDashing = false
@@ -49,12 +51,20 @@ local slamMinFlightUntil = 0
 
 local isUltHovering = false
 local ultHoverPos = Vector3.new(0, 145, 0)
+local ultSlowUntil = 0
+local ultSlowSpeed = 6
 
 local isStalling = false
+local isVaulting = false
+local isActivelyClimbing = false
 local stallStartTime = 0
 local lastStallReportTime = 0
 local lastStallSpot = ""
 local stallHopCooldownUntil = 0
+local ledgeVaultCooldownUntil = 0
+local lastClimbDustTime = 0
+local climbStamina = Constants.CLIMB_MAX_STAMINA
+local wallNormal = Vector3.new(0, 0, 1)
 
 local knockbackStunUntil = 0
 
@@ -86,6 +96,114 @@ local function buildArenaRayParams(char: Model): RaycastParams
 		params.FilterDescendantsInstances = { char }
 	end
 	return params
+end
+
+local function findClimbWall(hrp: BasePart, params: RaycastParams): (RaycastResult?, string?)
+	local center = Constants.ARENA_CENTER
+	if hrp.Position.Y >= center.Y + 1.5 or hrp.Position.Y <= Constants.KILL_PLANE_Y + 4 then
+		return nil, nil
+	end
+
+	local toCenter = Vector3.new(center.X - hrp.Position.X, 0, center.Z - hrp.Position.Z)
+	local inwardDir = if toCenter.Magnitude > 0.1 then toCenter.Unit else Vector3.new(0, 0, -1)
+	local dirs = {
+		inwardDir,
+		hrp.CFrame.LookVector,
+		-hrp.CFrame.LookVector,
+		hrp.CFrame.RightVector,
+		-hrp.CFrame.RightVector,
+		(inwardDir + hrp.CFrame.RightVector).Unit,
+		(inwardDir - hrp.CFrame.RightVector).Unit,
+		(hrp.CFrame.LookVector + hrp.CFrame.RightVector).Unit,
+	}
+
+	local bestHit: RaycastResult? = nil
+	local bestDist = math.huge
+	local bestName: string? = nil
+
+	for _, d in ipairs(dirs) do
+		local flatD = Vector3.new(d.X, 0, d.Z)
+		if flatD.Magnitude > 0.05 then
+			local hit = Workspace:Raycast(hrp.Position, flatD.Unit * 5.4, params)
+			if hit then
+				local isClimb = hit.Instance:GetAttribute("IsClimbWall") == true
+					or hit.Instance:GetAttribute("IsStallSurface") == true
+				if isClimb and math.abs(hit.Normal.Y) < 0.75 and hit.Distance < bestDist then
+					bestDist = hit.Distance
+					bestHit = hit
+					local attr = hit.Instance:GetAttribute("StallName")
+					bestName = if type(attr) == "string" then attr else "Arena Cliff Wall"
+				end
+			end
+		end
+	end
+
+	return bestHit, bestName
+end
+
+local function triggerLedgeVault(char: Model, hrp: BasePart, normal: Vector3)
+	if isVaulting then
+		return
+	end
+	isVaulting = true
+	ledgeVaultCooldownUntil = os.clock() + 0.75
+	isStalling = false
+	isActivelyClimbing = false
+	climbStamina = Constants.CLIMB_MAX_STAMINA
+
+	local center = Constants.ARENA_CENTER
+	local flatOut = Vector3.new(hrp.Position.X - center.X, 0, hrp.Position.Z - center.Z)
+	local outDir = if flatOut.Magnitude > 0.1 then flatOut.Unit else Vector3.new(normal.X, 0, normal.Z)
+	if outDir.Magnitude < 0.05 then
+		outDir = Vector3.new(0, 0, 1)
+	else
+		outDir = Vector3.new(outDir.X, 0, outDir.Z).Unit
+	end
+	local inward = -outDir
+
+	local startPos = hrp.Position
+	-- Parabolic Bezier arc: rises cleanly UP clearing the rim (peak), then lands 6 studs INSIDE the arena deck!
+	local peakPos = Vector3.new(
+		center.X + outDir.X * (Constants.ARENA_RADIUS + 2.2),
+		center.Y + 6.8,
+		center.Z + outDir.Z * (Constants.ARENA_RADIUS + 2.2)
+	)
+	local landPos = Vector3.new(
+		center.X + outDir.X * (Constants.ARENA_RADIUS - 6.0),
+		center.Y + 4.2,
+		center.Z + outDir.Z * (Constants.ARENA_RADIUS - 6.0)
+	)
+
+	if animationController then
+		animationController.SetLoop(char, nil, currentCharacterId)
+		animationController.PlayAction(char, "BounceFlip", currentCharacterId)
+	end
+	if hudController then
+		hudController.SetStallIndicator(false)
+		hudController.ShowTechPopup("LEDGE VAULT!", Color3.fromRGB(115, 255, 190))
+	end
+	Remotes.Get().TechEvent:FireServer("JumpCancel", "LedgeVault")
+
+	local vaultDur = 0.22
+	local t0 = os.clock()
+	local conn: RBXScriptConnection
+	conn = RunService.Heartbeat:Connect(function()
+		if not hrp or not hrp.Parent then
+			isVaulting = false
+			conn:Disconnect()
+			return
+		end
+		local t = math.clamp((os.clock() - t0) / vaultDur, 0, 1)
+		local u = 1 - t
+		local pos = (u * u) * startPos + (2 * u * t) * peakPos + (t * t) * landPos
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.CFrame = CFrame.lookAt(pos, pos + inward)
+		if t >= 1 then
+			isVaulting = false
+			conn:Disconnect()
+			hrp.AssemblyLinearVelocity = inward * 24 + Vector3.new(0, 8, 0)
+		end
+	end)
 end
 
 local function triggerBounce(hrp: BasePart, normal: Vector3, hVel: Vector3, spotName: string?)
@@ -134,7 +252,14 @@ function MovementController.IsInMovementLock(): boolean
 end
 
 function MovementController.ToggleSprint()
-	mobileSprintToggle = not mobileSprintToggle
+	sprintToggledOn = not sprintToggledOn
+end
+
+function MovementController.SetSprintToggleMode(useToggle: boolean)
+	shiftToggleMode = useToggle
+	if not useToggle then
+		sprintToggledOn = false
+	end
 end
 
 function MovementController.IsSprinting(): boolean
@@ -260,9 +385,291 @@ function MovementController.StartDash(direction: Vector3, speed: number, duratio
 	end
 end
 
+function MovementController.SetUltCastSlow(duration: number, walkSpeed: number)
+	ultSlowUntil = os.clock() + duration
+	ultSlowSpeed = walkSpeed
+end
+
+function MovementController.TryTeleportBehindTarget(aimDir: Vector3, maxRange: number?, swapMode: boolean?): (boolean, Vector3?, Vector3?)
+	local char, _, hrp = getCharacterParts()
+	if not char or not hrp then
+		return false, nil, nil
+	end
+	local range = maxRange or 52
+	local flatAim = Vector3.new(aimDir.X, 0, aimDir.Z)
+	if flatAim.Magnitude < 0.05 then
+		flatAim = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z)
+	end
+	if flatAim.Magnitude < 0.05 then
+		flatAim = Vector3.new(0, 0, -1)
+	end
+	flatAim = flatAim.Unit
+
+	local bestTargetPos: Vector3? = nil
+	local bestScore = -math.huge
+
+	local function considerModel(model: Model?)
+		if not model or model == char or not model.Parent then
+			return
+		end
+		local hum = model:FindFirstChildOfClass("Humanoid")
+		local targetRoot = model:FindFirstChild("HumanoidRootPart")
+		if not hum or hum.Health <= 0 or not targetRoot or not targetRoot:IsA("BasePart") then
+			return
+		end
+		local delta = targetRoot.Position - hrp.Position
+		local dist = delta.Magnitude
+		if dist > range or dist < 2 then
+			return
+		end
+		local flatDelta = Vector3.new(delta.X, 0, delta.Z)
+		if flatDelta.Magnitude < 0.5 then
+			return
+		end
+		local dot = flatDelta.Unit:Dot(flatAim)
+		if dot >= 0.52 then
+			local score = dot * 100 - dist
+			if score > bestScore then
+				bestScore = score
+				bestTargetPos = targetRoot.Position
+			end
+		end
+	end
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= localPlayer then
+			considerModel(player.Character)
+		end
+	end
+	local dummiesFolder = Workspace:FindFirstChild("TrainingDummies")
+	if dummiesFolder then
+		for _, child in ipairs(dummiesFolder:GetChildren()) do
+			if child:IsA("Model") then
+				considerModel(child)
+			end
+		end
+	end
+
+	if not bestTargetPos then
+		local blinkVec = flatAim * 16 + Vector3.new(0, 28, 0)
+		local rayParams = buildArenaRayParams(char)
+		local hit = Workspace:Raycast(hrp.Position, blinkVec, rayParams)
+		local tpPos = if hit then (hit.Position - blinkVec.Unit * 2.5) else (hrp.Position + blinkVec)
+		hrp.CFrame = CFrame.lookAt(tpPos, tpPos + flatAim)
+		hrp.AssemblyLinearVelocity = flatAim * 22 + Vector3.new(0, 32, 0)
+		return false, tpPos, flatAim
+	end
+
+	local toTarget = Vector3.new(bestTargetPos.X - hrp.Position.X, 0, bestTargetPos.Z - hrp.Position.Z)
+	local flatDir = if toTarget.Magnitude > 0.1 then toTarget.Unit else flatAim
+
+	if swapMode then
+		if cameraController then
+			cameraController.HitPunch(3.5, 0.4, 0.12)
+		end
+		return true, bestTargetPos, flatDir
+	end
+
+	local desiredBehind = bestTargetPos - flatDir * 4.5 + Vector3.new(0, 2.5, 0)
+	local rayParams = buildArenaRayParams(char)
+	local rayDelta = desiredBehind - bestTargetPos
+	local hit = Workspace:Raycast(bestTargetPos, rayDelta, rayParams)
+	local tpPos = if hit then (hit.Position + flatDir * 1.5) else desiredBehind
+
+	hrp.CFrame = CFrame.lookAt(tpPos, Vector3.new(bestTargetPos.X, tpPos.Y, bestTargetPos.Z))
+	hrp.AssemblyLinearVelocity = flatDir * 16 + Vector3.new(0, 12, 0)
+	if cameraController then
+		cameraController.HitPunch(3.8, 0.45, 0.14)
+	end
+	return true, bestTargetPos, flatDir
+end
+
+function MovementController.ApplyAirBoost(aimDir: Vector3, upSpeed: number, fwdSpeed: number)
+	local char, hum, hrp = getCharacterParts()
+	if not char or not hum or not hrp then
+		return
+	end
+	local flat = Vector3.new(aimDir.X, 0, aimDir.Z)
+	if flat.Magnitude < 0.05 then
+		flat = hrp.CFrame.LookVector
+	end
+	flat = flat.Unit
+	hrp.AssemblyLinearVelocity = flat * fwdSpeed + Vector3.new(0, upSpeed, 0)
+	hum:ChangeState(Enum.HumanoidStateType.Jumping)
+	if cameraController then
+		cameraController.Shake(0.38, 0.12)
+	end
+end
+
+function MovementController.StartMeleeFlow(
+	steps: number,
+	stepSpeed: number,
+	stepInterval: number,
+	onStep: (number, Vector3, Vector3) -> (),
+	onFinish: (Vector3, Vector3) -> ()
+)
+	local char, _, hrp = getCharacterParts()
+	if not char or not hrp then
+		return
+	end
+	isDashing = false
+	task.spawn(function()
+		local lastDir = Vector3.new(0, 0, -1)
+		for stepIdx = 1, steps do
+			if not hrp or not hrp.Parent then
+				break
+			end
+			local aim = if cameraController then cameraController.GetAimDirection() else hrp.CFrame.LookVector
+			local flat = Vector3.new(aim.X, 0, aim.Z)
+			flat = if flat.Magnitude < 0.05 then hrp.CFrame.LookVector else flat.Unit
+			lastDir = flat
+			hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + flat)
+			local curY = hrp.AssemblyLinearVelocity.Y
+			hrp.AssemblyLinearVelocity = flat * stepSpeed + Vector3.new(0, math.max(curY * 0.4, 8), 0)
+
+			if animationController and char.Parent then
+				animationController.PlayAction(char, "M1_" .. tostring(((stepIdx - 1) % 4) + 1), currentCharacterId, stepInterval + 0.08)
+			end
+			if cameraController then
+				cameraController.Shake(if stepIdx == steps then 0.52 else 0.22, 0.12)
+			end
+			onStep(stepIdx, flat, hrp.Position)
+			task.wait(stepInterval)
+		end
+		if hrp and hrp.Parent then
+			onFinish(lastDir, hrp.Position)
+		end
+	end)
+end
+
+function MovementController.StartDragonCharge(
+	aimDir: Vector3,
+	speed: number,
+	duration: number,
+	weaveAmp: number,
+	onTick: (Vector3, Vector3) -> (),
+	onFinish: (Vector3, Vector3) -> ()
+)
+	local char, _, hrp = getCharacterParts()
+	if not char or not hrp then
+		return
+	end
+	isDashing = false
+	isSlamming = false
+	local startT = os.clock()
+	local lastTick = 0
+	local flatBase = Vector3.new(aimDir.X, 0, aimDir.Z)
+	flatBase = if flatBase.Magnitude < 0.05 then hrp.CFrame.LookVector else flatBase.Unit
+
+	local conn: RBXScriptConnection
+	conn = RunService.Heartbeat:Connect(function()
+		local elapsed = os.clock() - startT
+		if not hrp or not hrp.Parent or elapsed >= duration then
+			conn:Disconnect()
+			if hrp and hrp.Parent then
+				hrp.AssemblyLinearVelocity = flatBase * 18 + Vector3.new(0, 14, 0)
+				onFinish(flatBase, hrp.Position)
+			end
+			return
+		end
+
+		local liveAim = if cameraController then cameraController.GetAimDirection() else flatBase
+		local flat = Vector3.new(liveAim.X, 0, liveAim.Z)
+		if flat.Magnitude > 0.05 then
+			flatBase = flat.Unit
+		end
+
+		local right = Vector3.new(-flatBase.Z, 0, flatBase.X)
+		local lateral = if weaveAmp > 0 then right * (math.cos(elapsed * 16) * weaveAmp * 3.2) else Vector3.zero
+		local forwardVel = flatBase * speed + lateral
+		hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + forwardVel.Unit)
+		hrp.AssemblyLinearVelocity = Vector3.new(forwardVel.X, math.max(hrp.AssemblyLinearVelocity.Y * 0.3, 4), forwardVel.Z)
+
+		if (elapsed - lastTick) >= 0.11 then
+			lastTick = elapsed
+			onTick(flatBase, hrp.Position)
+		end
+	end)
+end
+
+function MovementController.StartODMGrapple(aimDir: Vector3, onArrive: (Vector3) -> ()): (boolean, Vector3?)
+	local char, hum, hrp = getCharacterParts()
+	if not char or not hum or not hrp then
+		return false, nil
+	end
+	local anchor: Vector3? = nil
+	local bestDist = 64
+
+	local flatAim = Vector3.new(aimDir.X, 0, aimDir.Z)
+	flatAim = if flatAim.Magnitude < 0.05 then Vector3.new(0, 0, -1) else flatAim.Unit
+	local function checkTarget(model: Model?)
+		if not model or model == char or not model.Parent then
+			return
+		end
+		local tr = model:FindFirstChild("HumanoidRootPart")
+		if tr and tr:IsA("BasePart") then
+			local delta = tr.Position - hrp.Position
+			if delta.Magnitude <= bestDist and delta.Magnitude > 3 and delta.Unit:Dot(aimDir.Unit) >= 0.55 then
+				bestDist = delta.Magnitude
+				anchor = tr.Position + Vector3.new(0, 2.5, 0)
+			end
+		end
+	end
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= localPlayer then
+			checkTarget(p.Character)
+		end
+	end
+	local df = Workspace:FindFirstChild("TrainingDummies")
+	if df then
+		for _, c in ipairs(df:GetChildren()) do
+			if c:IsA("Model") then
+				checkTarget(c)
+			end
+		end
+	end
+
+	if not anchor then
+		local hit = Workspace:Raycast(hrp.Position, aimDir.Unit * 62, buildArenaRayParams(char))
+		if hit then
+			anchor = hit.Position + hit.Normal * 2.5
+		else
+			anchor = hrp.Position + aimDir.Unit * 38 + Vector3.new(0, 14, 0)
+		end
+	end
+
+	local targetPt = anchor :: Vector3
+	isDashing = false
+	isSlamming = false
+	hum:ChangeState(Enum.HumanoidStateType.Freefall)
+	local startT = os.clock()
+	local conn: RBXScriptConnection
+	conn = RunService.Heartbeat:Connect(function()
+		if not hrp.Parent or (os.clock() - startT) > 0.40 then
+			conn:Disconnect()
+			if hrp.Parent then
+				hrp.AssemblyLinearVelocity = flatAim * 24 + Vector3.new(0, 22, 0)
+				onArrive(hrp.Position)
+			end
+			return
+		end
+		local delta = targetPt - hrp.Position
+		if delta.Magnitude <= 6.0 then
+			conn:Disconnect()
+			hrp.AssemblyLinearVelocity = delta.Unit * 20 + Vector3.new(0, 26, 0)
+			onArrive(hrp.Position)
+			return
+		end
+		hrp.AssemblyLinearVelocity = delta.Unit * 116
+	end)
+	return true, targetPt
+end
+
+MovementController.TryGokuInstantTransmission = MovementController.TryTeleportBehindTarget
+
 function MovementController.StartSlamLeap(launchUp: number, launchForward: number, direction: Vector3, onImpact: (Vector3) -> ())
-	local _, hum, hrp = getCharacterParts()
-	if not hum or not hrp then
+	local char, hum, hrp = getCharacterParts()
+	if not char or not hum or not hrp then
 		return
 	end
 	isDashing = false
@@ -276,6 +683,16 @@ function MovementController.StartSlamLeap(launchUp: number, launchForward: numbe
 		flat = hrp.CFrame.LookVector
 	end
 	flat = flat.Unit
+
+	-- TeleportKick Unique E: Wall-safe Instant Transmission / Flash Step Blink (+10 forward, +12 up)!
+	local def = CharacterConfig.Get(currentCharacterId)
+	if def.Skills.Slam.Style == "TeleportKick" then
+		local blinkVec = flat * 10 + Vector3.new(0, 12, 0)
+		local rayParams = buildArenaRayParams(char)
+		local hit = Workspace:Raycast(hrp.Position, blinkVec, rayParams)
+		local targetPos = if hit then (hit.Position - blinkVec.Unit * 2.5) else (hrp.Position + blinkVec)
+		hrp.CFrame = CFrame.lookAt(targetPos, targetPos + flat)
+	end
 
 	hrp.AssemblyLinearVelocity = flat * launchForward + Vector3.new(0, launchUp, 0)
 	hum:ChangeState(Enum.HumanoidStateType.Jumping)
@@ -343,29 +760,29 @@ function MovementController.Init(hudCtrl: any, camCtrl: any, vfxCtrl: any, animC
 	vfxController = vfxCtrl
 	animationController = animCtrl
 
-	-- Sprint input (Double-Tap W, Hold LeftControl, Gamepad L3)
+	-- Sprint input (LeftShift / RightShift / Gamepad L3) + Space climb hold (NO double-tap W!)
 	UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
 		if gameProcessed then
 			return
 		end
-		if input.KeyCode == Enum.KeyCode.LeftControl then
-			holdingCtrlSprint = true
-		elseif input.KeyCode == Enum.KeyCode.W then
-			local now = os.clock()
-			if (now - lastWTapTime) <= Constants.DOUBLE_TAP_W_WINDOW then
-				doubleTapSprint = true
+		if input.KeyCode == Enum.KeyCode.LeftShift or input.KeyCode == Enum.KeyCode.RightShift then
+			if shiftToggleMode then
+				sprintToggledOn = not sprintToggledOn
+			else
+				holdingShiftSprint = true
 			end
-			lastWTapTime = now
+		elseif input.KeyCode == Enum.KeyCode.Space then
+			holdingSpaceClimb = true
 		elseif input.KeyCode == Enum.KeyCode.ButtonL3 then
-			mobileSprintToggle = not mobileSprintToggle
+			sprintToggledOn = not sprintToggledOn
 		end
 	end)
 
 	UserInputService.InputEnded:Connect(function(input: InputObject)
-		if input.KeyCode == Enum.KeyCode.LeftControl then
-			holdingCtrlSprint = false
-		elseif input.KeyCode == Enum.KeyCode.W then
-			doubleTapSprint = false
+		if input.KeyCode == Enum.KeyCode.LeftShift or input.KeyCode == Enum.KeyCode.RightShift then
+			holdingShiftSprint = false
+		elseif input.KeyCode == Enum.KeyCode.Space then
+			holdingSpaceClimb = false
 		end
 	end)
 
@@ -400,12 +817,24 @@ function MovementController.Init(hudCtrl: any, camCtrl: any, vfxCtrl: any, animC
 				cameraController.Shake(0.32, 0.1)
 			end
 			Remotes.Get().TechEvent:FireServer("JumpCancel", "")
-		elseif isStalling and now >= stallHopCooldownUntil then
+		elseif isStalling and now >= stallHopCooldownUntil and climbStamina >= Constants.CLIMB_DRAIN_HOP then
+			climbStamina = math.max(0, climbStamina - Constants.CLIMB_DRAIN_HOP)
 			stallHopCooldownUntil = now + Constants.STALL_HOP_COOLDOWN
-			local vel = hrp.AssemblyLinearVelocity
-			hrp.AssemblyLinearVelocity = Vector3.new(vel.X, Constants.STALL_HOP_UP, vel.Z)
-			if hudController then
-				hudController.ShowTechPopup("STALL HOP!", Color3.fromRGB(145, 255, 170))
+			if hrp.Position.Y >= Constants.ARENA_CENTER.Y - 8.5 then
+				triggerLedgeVault(char, hrp, wallNormal)
+			else
+				local moveDir = hum.MoveDirection
+				local steer = Vector3.new(moveDir.X, 0, moveDir.Z) * 24
+				-- Push cleanly UP & slightly away if steering out, NEVER glue into wall!
+				local away = if moveDir:Dot(wallNormal) > 0.2 then wallNormal * 26 else Vector3.zero
+				hrp.AssemblyLinearVelocity = steer + away + Vector3.new(0, Constants.STALL_HOP_UP, 0)
+				if animationController then
+					animationController.PlayAction(char, "BounceFlip", currentCharacterId)
+				end
+				if hudController then
+					hudController.ShowTechPopup("WALL HOP!", Color3.fromRGB(145, 255, 170))
+				end
+				Remotes.Get().TechEvent:FireServer("JumpCancel", "WallHop")
 			end
 		end
 	end)
@@ -422,6 +851,9 @@ function MovementController.Init(hudCtrl: any, camCtrl: any, vfxCtrl: any, animC
 
 		if isUltHovering then
 			hrp.CFrame = CFrame.new(ultHoverPos)
+			return
+		end
+		if isVaulting then
 			return
 		end
 
@@ -491,9 +923,17 @@ function MovementController.Init(hudCtrl: any, camCtrl: any, vfxCtrl: any, animC
 			end
 		end
 
-		-- 4. Sprint WalkSpeed, FOV & Run Animation + Air Steering
+		-- Instant Spawn Shield Break when the player starts moving or jumps!
+		if char:GetAttribute("HasSpawnShield") == true and (hum.MoveDirection.Magnitude > 0.08 or holdingSpaceClimb) then
+			if (now - lastShieldBreakSent) >= 0.25 then
+				lastShieldBreakSent = now
+				Remotes.Get().PlayerModeEvent:FireServer("BreakSpawnShield")
+			end
+		end
+
+		-- 4. Sprint WalkSpeed, FOV & Run Animation + Air Steering (LeftShift Sprint)
 		local airborne = isAirborne(hum)
-		local wantsSprint = (holdingCtrlSprint or doubleTapSprint or mobileSprintToggle)
+		local wantsSprint = (holdingShiftSprint or sprintToggledOn)
 			and hum.MoveDirection.Magnitude > 0.1
 			and not isChargingState
 			and not isGuardingState
@@ -501,14 +941,19 @@ function MovementController.Init(hudCtrl: any, camCtrl: any, vfxCtrl: any, animC
 			and not isSlamming
 			and now >= knockbackStunUntil
 
-		if isGuardingState then
+		local boostUntil = tonumber(char:GetAttribute("SpeedBoostUntil")) or 0
+		local speedBonus = if now < boostUntil then 9 else 0
+
+		if now < ultSlowUntil then
+			hum.WalkSpeed = ultSlowSpeed
+		elseif isGuardingState then
 			hum.WalkSpeed = Constants.GUARD_WALK_SPEED
 		elseif isChargingState then
 			hum.WalkSpeed = Constants.CHARGE_WALK_SPEED
 		elseif wantsSprint then
-			hum.WalkSpeed = Constants.SPRINT_WALK_SPEED
+			hum.WalkSpeed = Constants.SPRINT_WALK_SPEED + speedBonus
 		else
-			hum.WalkSpeed = Constants.BASE_WALK_SPEED
+			hum.WalkSpeed = Constants.BASE_WALK_SPEED + speedBonus
 		end
 
 		local sprintingOnGround = wantsSprint and not airborne
@@ -550,56 +995,85 @@ function MovementController.Init(hudCtrl: any, camCtrl: any, vfxCtrl: any, animC
 			end
 		end
 
-		-- Cliff Stall check (when airborne, descending, and pressing against a Stall surface)
+		-- Non-Sticky Cliff Wall-Climb & Auto Ledge-Vault (ONLY engages when pushing INTO wall or holding Space — zero wall suction!)
+		if not airborne and hrp.Position.Y >= Constants.ARENA_CENTER.Y - 2.0 then
+			climbStamina = math.min(Constants.CLIMB_MAX_STAMINA, climbStamina + Constants.CLIMB_RECHARGE_RATE * dt)
+		end
+
+		local wallHit: RaycastResult? = nil
 		local foundStallSpot: string? = nil
-		if airborne and not isDashing and vel.Y < 2 then
-			local checkDirs = {
-				hrp.CFrame.LookVector * 3.4,
-				-hrp.CFrame.LookVector * 3.2,
-				hrp.CFrame.RightVector * 3.2,
-				-hrp.CFrame.RightVector * 3.2,
-				Vector3.new(0, -4.4, 0),
-			}
-			for _, offset in ipairs(checkDirs) do
-				local hit = Workspace:Raycast(hrp.Position, offset + Vector3.new(0, -1.2, 0), params)
-				if hit then
-					local isStallAttr = hit.Instance:GetAttribute("IsStallSurface") == true
-					local nY = hit.Normal.Y
-					local belowRim = hrp.Position.Y < (Constants.ARENA_CENTER.Y - 1.5)
-					if isStallAttr or (belowRim and nY >= 0.12 and nY <= 0.72) then
-						local attrName = hit.Instance:GetAttribute("StallName")
-						foundStallSpot = if type(attrName) == "string" then attrName else "Cliff Ledge"
-						break
+		if airborne and not isDashing and not isSlamming and now >= knockbackStunUntil and now >= ledgeVaultCooldownUntil and climbStamina > 0 then
+			wallHit, foundStallSpot = findClimbWall(hrp, params)
+		end
+
+		local engagedClimb = false
+		if wallHit and foundStallSpot then
+			local nFlat = Vector3.new(wallHit.Normal.X, 0, wallHit.Normal.Z)
+			local candidateNormal = if nFlat.Magnitude > 0.05 then nFlat.Unit else Vector3.new(0, 0, 1)
+			local moveDir = hum.MoveDirection
+			local intoWall = moveDir:Dot(-candidateNormal)
+			local awayFromWall = moveDir:Dot(candidateNormal)
+
+			-- ONLY cling/climb if actively pressing into the cliff or holding Space, and NEVER if pressing away!
+			if awayFromWall <= 0.25 and (intoWall > 0.22 or holdingSpaceClimb) then
+				engagedClimb = true
+				wallNormal = candidateNormal
+
+				-- Effortless Automatic Ledge Vault when near the top of the arena rim!
+				if hrp.Position.Y >= Constants.ARENA_CENTER.Y - 6.0 and (intoWall > 0.15 or holdingSpaceClimb or vel.Y > 4) then
+					triggerLedgeVault(char, hrp, wallNormal)
+					return
+				end
+
+				local wallRight = Vector3.new(-wallNormal.Z, 0, wallNormal.X)
+				local alongWall = moveDir:Dot(wallRight)
+				local climbingNow = (intoWall > 0.22 or holdingSpaceClimb)
+
+				local targetY: number
+				if climbingNow then
+					targetY = Constants.CLIMB_UP_SPEED
+					climbStamina = math.max(0, climbStamina - Constants.CLIMB_DRAIN_UP * dt)
+					if vfxController and (now - lastClimbDustTime) >= 0.22 then
+						lastClimbDustTime = now
+						vfxController.SpawnSprintDust(wallHit.Position, currentCharacterId)
 					end
+				else
+					targetY = math.max(vel.Y, Constants.STALL_MAX_FALL_SPEED)
+					climbStamina = math.max(0, climbStamina - Constants.CLIMB_DRAIN_IDLE * dt)
+				end
+
+				-- Zero suction glue! Gentle zero-pull horizontal slide + crisp vertical climb
+				hrp.AssemblyLinearVelocity = (wallRight * (alongWall * Constants.CLIMB_SHIMMY_SPEED))
+					+ Vector3.new(0, targetY, 0)
+
+				if not isStalling or climbingNow ~= isActivelyClimbing then
+					if not isStalling then
+						stallStartTime = now
+						lastStallReportTime = now
+					end
+					isStalling = true
+					isActivelyClimbing = climbingNow
+					if animationController then
+						animationController.SetLoop(char, if climbingNow then "Climb" else "Stall", currentCharacterId)
+					end
+				end
+
+				lastStallSpot = foundStallSpot
+				local elapsed = now - stallStartTime
+				if hudController then
+					hudController.SetStallIndicator(true, foundStallSpot, elapsed, climbStamina / Constants.CLIMB_MAX_STAMINA)
+				end
+				if now - lastStallReportTime >= Constants.STALL_REWARD_INTERVAL then
+					lastStallReportTime = now
+					Remotes.Get().TechEvent:FireServer("Stall", lastStallSpot, elapsed)
 				end
 			end
 		end
 
-		if foundStallSpot then
-			-- Cap fall speed so player grips/surfs along the cliff spot
-			if vel.Y < Constants.STALL_MAX_FALL_SPEED then
-				hrp.AssemblyLinearVelocity = Vector3.new(vel.X, Constants.STALL_MAX_FALL_SPEED, vel.Z)
-			end
-			if not isStalling then
-				isStalling = true
-				stallStartTime = now
-				lastStallReportTime = now
-				if animationController then
-					animationController.SetLoop(char, "Stall", currentCharacterId)
-				end
-			end
-			lastStallSpot = foundStallSpot
-			local elapsed = now - stallStartTime
-			if hudController then
-				hudController.SetStallIndicator(true, foundStallSpot, elapsed)
-			end
-			if now - lastStallReportTime >= Constants.STALL_REWARD_INTERVAL then
-				lastStallReportTime = now
-				Remotes.Get().TechEvent:FireServer("Stall", lastStallSpot, elapsed)
-			end
-		else
+		if not engagedClimb then
 			if isStalling then
 				isStalling = false
+				isActivelyClimbing = false
 				if animationController and not isChargingState and not isGuardingState and not isSlamming then
 					animationController.SetLoop(char, nil, currentCharacterId)
 				end
