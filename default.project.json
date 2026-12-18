@@ -1,0 +1,49 @@
+{
+  "name": "DoomSumo",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "$className": "ReplicatedStorage",
+      "Shared": {
+        "$path": "src/shared"
+      }
+    },
+    "ServerScriptService": {
+      "$className": "ServerScriptService",
+      "Server": {
+        "$path": "src/server"
+      }
+    },
+    "StarterPlayer": {
+      "$className": "StarterPlayer",
+      "$properties": {
+        "EnableMouseLockOption": true,
+        "CameraMinZoomDistance": 0.5,
+        "CameraMaxZoomDistance": 20,
+        "AutoJumpEnabled": false
+      },
+      "StarterPlayerScripts": {
+        "$className": "StarterPlayerScripts",
+        "Client": {
+          "$path": "src/client"
+        }
+      }
+    },
+    "Workspace": {
+      "$className": "Workspace",
+      "$properties": {
+        "Gravity": 150
+      }
+    },
+    "Lighting": {
+      "$className": "Lighting",
+      "$properties": {
+        "ClockTime": 17.4,
+        "Brightness": 2.2,
+        "GlobalShadows": true,
+        "Ambient": [0.28, 0.24, 0.30],
+        "OutdoorAmbient": [0.42, 0.36, 0.38]
+      }
+    }
+  }
+}

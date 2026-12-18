@@ -1,0 +1,18 @@
+# Versioned Roblox place backups (keep DoomSumo.rbxl as the main file)
+DoomSumo_v*.rbxl
+
+# Roblox Studio lock / temporary files
+*.rbxl.lock
+*.rbxlx.lock
+*.rbxm.lock
+
+# Blender auto-backup files
+*.blend1
+*.blend2
+*.blend@
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
